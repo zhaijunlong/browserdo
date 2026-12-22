@@ -6,6 +6,12 @@ What changed in each version of BrowserDo, newest first. Each version is on npm 
 [embiody.com/browserdo/releases](https://embiody.com/browserdo/releases/); for the browser itself,
 see the [Embiody release notes](https://embiody.com/releases/).
 
+## 1.0.1
+
+December 22, 2026
+
+- **Mac:** BrowserDo starts Embiody as the Dock does, so macOS asks about and grants privacy permissions (Full Disk Access, files and folders, camera, microphone) to Embiody, not to the terminal or app the agent runs in. Before, Embiody started by an agent could not import from Chrome even with Full Disk Access turned on for it.
+
 ## 1.0.0
 
 December 22, 2026

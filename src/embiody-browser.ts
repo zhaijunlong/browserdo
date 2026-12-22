@@ -771,13 +771,23 @@ async function isPortAlive(port: number): Promise<boolean> {
 }
 
 /**
- * Start the exe outside the client's app container (startOutsideContainer), without waiting for it;
- * BrowserDo finds it through its port file, not as its child.
+ * Start the browser without waiting for it, so that it is not the client's: on Windows outside the
+ * client's app container (startOutsideContainer), on a Mac through LaunchServices. BrowserDo finds
+ * it through its port file, not as its child.
  */
 async function launchExe(exePath: string): Promise<void> {
   const args = SHARED_PROFILE ? sharedLaunchArgs() : buildLaunchArgs();
-  // No app container and no console group to leave on a Mac: a detached child is enough, and,
-  // with no container to break the updater in, it starts as the Windows path does, updater and all.
+  // On a Mac through LaunchServices, as the Dock starts it: a child of BrowserDo would be the
+  // agent's app's (Terminal, Claude) for macOS privacy, which then asks about and grants Full Disk
+  // Access, camera, files and folders by that app, not Embiody. `open` returns once the
+  // app is launched; BrowserDo finds it through its port file anyway. -n: another instance, which
+  // hands over to one already open on this profile, as a direct start does.
+  const app = process.platform === "darwin" ? /^(.+\.app)\/Contents\/MacOS\/[^/]+$/.exec(exePath)?.[1] : undefined;
+  if (app) {
+    await execFileAsync("/usr/bin/open", ["-n", "-a", app, "--args", ...args], { timeout: 30_000 });
+    return;
+  }
+  // Not in an app (a bare build output) or not a Mac: a detached child.
   if (process.platform !== "win32") {
     const child = spawn(exePath, args, { stdio: "ignore", detached: true });
     // A program that cannot start emits "error", which would otherwise end BrowserDo.

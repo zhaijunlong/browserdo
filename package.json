@@ -1,6 +1,6 @@
 {
   "name": "browserdo-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Built for AI agents. Shared with people. The MCP server for Embiody, the browser for Windows and Mac your AI agent works in while you keep using your computer.",
   "mcpName": "io.github.zhaijunlong/browserdo",
   "type": "module",
