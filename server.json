@@ -2,27 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.zhaijunlong/browserdo",
   "title": "BrowserDo",
-  "description": "Lets your AI agent read pages and act in Embiody, a Windows browser, while you keep using your PC.",
+  "description": "Lets your AI agent read pages and act in Embiody, a browser for Windows and Mac, as you work.",
   "repository": {
     "url": "https://github.com/zhaijunlong/browserdo",
     "source": "github"
   },
   "websiteUrl": "https://embiody.com/browserdo/",
-  "version": "0.9.7",
+  "version": "1.0.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "browserdo-mcp",
-      "version": "0.9.7",
-      "transport": {
-        "type": "stdio"
-      }
-    },
-    {
-      "registryType": "mcpb",
-      "identifier": "https://github.com/zhaijunlong/browserdo/releases/download/v0.9.7/browserdo-mcp-cldd-0.9.7.mcpb",
-      "version": "0.9.7",
-      "fileSha256": "59cf2685837a5a20f2c3829b14d6fd40ac17de8fa7b50ef7008b919d9043c319",
+      "version": "1.0.0",
       "transport": {
         "type": "stdio"
       }

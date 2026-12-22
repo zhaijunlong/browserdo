@@ -32,24 +32,24 @@ describe("downloadAndInstall: what an install that did not register says", () =>
     const { s, log } = steps({ reads: [said], registerMs: 60_000 });
     const text = await failure(s);
     assert.deepEqual(log, ["download", "clear", "run", "read"]);
-    assert.equal(text.startsWith(`Installing the Embiody browser failed: ${said} Pass this on to the person: installing works once that program is closed. It is tried again`), true, text);
+    assert.equal(text.startsWith(`Installing the Embiody browser failed: ${said} Pass this on to the person: installing works once that program is closed. browser_status with install: true tries again`), true, text);
   });
 
   it("a file in use reported only after the wait: the same words", async () => {
     const { s, log } = steps({ reads: [null, said] });
     const text = await failure(s);
-    assert.deepEqual(log, ["download", "clear", "run", "read", "read"]);
+    assert.deepEqual(log, ["download", "clear", "run", "read", "registered?", "read"]);
     assert.match(text, /failed: Setup cannot replace/);
   });
 
   it("no record of this install: the reason is unknown, as before", async () => {
     const { s } = steps();
-    assert.match(await failure(s), /failed: Embiody is still not in the registry after installing\. It is tried again/);
+    assert.match(await failure(s), /failed: Embiody(\.app)? is (still not in the registry|not in Applications) after installing\. browser_status with install: true tries again/);
   });
 
   it("a record that could not be cleared is never read: it may be an earlier one", async () => {
     const { s, log } = steps({ cleared: false, reads: [said, said] });
-    assert.match(await failure(s), /still not in the registry/);
+    assert.match(await failure(s), /still not in the registry|not in Applications/);
     assert.equal(log.includes("read"), false);
   });
 
@@ -71,5 +71,11 @@ describe("downloadAndInstall: what an install that did not register says", () =>
     assert.equal(await downloadAndInstall(s), "C:/path/to/embiody.exe");
     assert.deepEqual(log, ["download", "clear", "run", "read", "registered?"]);
     assert.notEqual(getInstallStatus().phase, "failed");
+  });
+
+  it("with no time to register (a Mac's copy is done when it returns), still looks once", async () => {
+    const { s } = steps({ reads: [null], exe: "/Applications/Embiody.app/Contents/MacOS/Embiody", registerMs: 0 });
+    setInstallStatus({ phase: "idle" });
+    assert.equal(await downloadAndInstall(s), "/Applications/Embiody.app/Contents/MacOS/Embiody");
   });
 });

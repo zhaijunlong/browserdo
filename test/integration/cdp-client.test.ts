@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { describe, it, afterEach } from "node:test";
 import { WebSocketServer } from "ws";
-import { MIN_EMBIODY_VERSION } from "../../src/browser_version.js";
+import { FULL_EMBIODY_VERSION, MIN_EMBIODY_VERSION } from "../../src/browser_version.js";
 import { CdpClient } from "../../src/cdp-client.js";
 
 /**
@@ -255,5 +255,135 @@ describe("CdpClient: the browser must be new enough", () => {
     await until(() => !client.isConnected);
     await client.sendCommand("Embiody.browserGetWindowInfo");
     assert.deepEqual(updated!.seen, ["Embiody.browserGetWindowInfo"]);
+  });
+});
+
+describe("CdpClient: saying who it is, for the browser's chrome://dashboard", () => {
+  const open: Fake[] = [];
+  const clients: CdpClient[] = [];
+  afterEach(async () => {
+    for (const c of clients.splice(0)) c.disconnect();
+    for (const b of open.splice(0)) await b.close();
+  });
+
+  it("is told on every connection, the latest info replacing the first; a browser that refuses it still gets commands", async () => {
+    const told: unknown[] = [];
+    // A browser too old for the command answers it with an error.
+    const answer = (msg: { id: number; method: string; params?: unknown }) => {
+      if (msg.method !== "Embiody.browserSetClientInfo") return { id: msg.id, result: {} };
+      told.push(msg.params);
+      return { id: msg.id, error: { message: "'Embiody.browserSetClientInfo' wasn't found" } };
+    };
+    const first = await fakeBrowser(answer);
+    open.push(first);
+    let second: Fake | undefined;
+    const client = new CdpClient("127.0.0.1", first.port, {
+      currentPort: () => null,
+      ensureRunning: async () => {
+        second = await fakeBrowser(answer);
+        open.push(second);
+        return second.port;
+      },
+    });
+    clients.push(client);
+    client.setClientInfo({ name: "BrowserDo", version: "1.2.3" });
+    await client.connect();
+    client.setClientInfo({ name: "BrowserDo", version: "1.2.3", agentName: "Claude Code" });
+    await client.sendCommand("Embiody.browserGetWindowInfo");
+    await until(() => told.length === 2);
+
+    await first.close();
+    await until(() => !client.isConnected);
+    await client.sendCommand("Embiody.browserGetWindowInfo");
+    await until(() => told.length === 3);
+    assert.deepEqual(told, [
+      { name: "BrowserDo", version: "1.2.3" },
+      { name: "BrowserDo", version: "1.2.3", agentName: "Claude Code" },
+      { name: "BrowserDo", version: "1.2.3", agentName: "Claude Code" },
+    ]);
+    assert.deepEqual(second!.seen, ["Embiody.browserSetClientInfo", "Embiody.browserGetWindowInfo"]);
+  });
+});
+
+describe("CdpClient: telling a browser older than some of its parameters", () => {
+  /** A browser whose browserSetClientInfo takes only these, refusing the rest, in Embiody's words. */
+  const olderBrowser = (takes: string[], told: unknown[]) =>
+    fakeBrowser((msg: { id: number; method: string; params?: any }) => {
+      if (msg.method !== "Embiody.browserSetClientInfo") return { id: msg.id, result: {} };
+      told.push(msg.params);
+      const unknown = Object.keys(msg.params).filter((name) => !takes.includes(name));
+      if (!unknown.length) return { id: msg.id, result: { success: true } };
+      const message = `Embiody.browserSetClientInfo has no parameter ${unknown.map((n) => `"${n}"`).join(", nor ")}. Its parameters: ${takes.join(", ")}. Nothing was done: a name the command does not know is refused, not ignored.`;
+      return { id: msg.id, error: { code: -32602, message } };
+    });
+  const full = { name: "BrowserDo", version: "1.2.3", agentName: "Claude Code", agentVersion: "2.1.0", businessName: "Hiring", latestVersion: "2.0.0", updateHow: { en: "restart" } };
+
+  it("tells it again with only what it takes, then only that for the rest of the connection; a new browser gets everything", async () => {
+    const told: unknown[] = [];
+    const told2: unknown[] = [];
+    const old = await olderBrowser(["name", "version", "agentName", "latestVersion", "updateHow"], told);
+    let newer: Fake | undefined;
+    const client = new CdpClient("127.0.0.1", old.port, {
+      currentPort: () => null,
+      ensureRunning: async () => (newer = await olderBrowser(Object.keys(full), told2)).port,
+    });
+    try {
+      client.setClientInfo(full);
+      await client.connect();
+      client.setClientInfo({ ...full, latestVersion: "2.0.1" });
+      await until(() => told.length === 3);
+      const { agentVersion, businessName, ...taken } = full;
+      assert.deepEqual(told, [full, taken, { ...taken, latestVersion: "2.0.1" }]);
+
+      await old.close();
+      await until(() => !client.isConnected);
+      await client.sendCommand("Embiody.browserGetWindowInfo");
+      await until(() => told2.length === 1);
+      assert.deepEqual(told2, [{ ...full, latestVersion: "2.0.1" }]);
+    } finally {
+      client.disconnect();
+      await newer?.close();
+    }
+  });
+
+  it("is not told again when the refusal does not list what it takes", async () => {
+    const told: unknown[] = [];
+    const browser = await fakeBrowser((msg: { id: number; method: string; params?: any }) => {
+      if (msg.method !== "Embiody.browserSetClientInfo") return { id: msg.id, result: {} };
+      told.push(msg.params);
+      return { id: msg.id, error: { code: -32602, message: "Invalid parameters", data: "version: string value expected" } };
+    });
+    const client = new CdpClient("127.0.0.1", browser.port);
+    try {
+      client.setClientInfo(full);
+      await client.connect();
+      // A retry would go out on the refusal, before the first answer; the second answer comes after it.
+      await client.sendCommand("Embiody.browserGetWindowInfo");
+      await client.sendCommand("Embiody.browserGetWindowInfo");
+      assert.deepEqual(told, [full]);
+    } finally {
+      client.disconnect();
+      await browser.close();
+    }
+  });
+});
+
+describe("CdpClient: a command the browser does not know", () => {
+  it("is refused with the version and how to update; updated and restarted, the browser takes it", async () => {
+    const refuse = (msg: { id: number; method: string }) => ({ id: msg.id, error: { code: -32601, message: `'${msg.method}' wasn't found` } });
+    const old = await fakeBrowser(refuse, "Chrome/156.0.8078.12 Embiody/0.9.0.5");
+    const updated = await fakeBrowser(undefined, `Chrome/156.0.8078.12 Embiody/${FULL_EMBIODY_VERSION}`);
+    const client = new CdpClient("127.0.0.1", old.port, { currentPort: () => null, ensureRunning: async () => updated.port });
+    try {
+      await client.connect();
+      await assert.rejects(client.sendCommand("Embiody.browserChooseFiles"), /wasn't found\. This Embiody is 0\.9\.0\.5; it takes /);
+      await assert.rejects(client.sendCommand("Page.nope"), { message: "'Page.nope' wasn't found" }, "Chromium's own commands: as they are");
+      await old.close();
+      await until(() => !client.isConnected);
+      assert.deepEqual(await client.sendCommand("Embiody.browserChooseFiles"), { method: "Embiody.browserChooseFiles" });
+    } finally {
+      client.disconnect();
+      await updated.close();
+    }
   });
 });

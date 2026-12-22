@@ -74,8 +74,9 @@ for (const dir of DIRS) {
 
       if (DECLARATION.test(line)) sawDeclaration = true;
 
-      // Ignore a /* that sits inside a line comment or a string; good enough for our own source.
-      const code = line.replace(/\/\/.*$/, "");
+      // Ignore a /* that sits inside a string or a line comment (a "**/*.pdf" glob, say); strings
+      // first, as a URL in one holds //. Good enough for our own source.
+      const code = line.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`/g, '""').replace(/\/\/.*$/, "");
       const open = code.lastIndexOf("/*");
       if (open >= 0 && code.indexOf("*/", open) < 0) openedAt = n;
     }

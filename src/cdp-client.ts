@@ -1,6 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import WebSocket from "ws";
-import { BROWSER_UPDATE_URL, BrowserVersionError, checkEmbiodyVersion, type VersionVerdict } from "./browser_version.js";
+import { BROWSER_UPDATE_URL, BrowserVersionError, checkEmbiodyVersion, type VersionVerdict, withUpdateNote } from "./browser_version.js";
 import { CDP_COMMAND_TIMEOUT_MS } from "./config.js";
+import { appendDebugLog } from "./logger.js";
+import { unknownReplyFields } from "./protocol_fields.js";
+import { unknownFields } from "./unknown_values.js";
 
 /**
  * Commands the kernel may hold to ask the person first (close their tab, use their tab, take
@@ -25,9 +29,26 @@ interface PendingCommand {
   resolve: (value: any) => void;
   reject: (reason: any) => void;
   timer: ReturnType<typeof setTimeout>;
+  method: string;
 }
 
 type CdpEventHandler = (method: string, params: any) => void;
+
+export interface ClientInfo {
+  name: string;
+  version: string;
+  /** The agent BrowserDo works for, as its MCP client names itself. */
+  agentName?: string;
+  /** Its version, as its MCP client gives it. */
+  agentVersion?: string;
+  /** The business the agent runs for (BROWSERDO_BUSINESS_NAME), and its version. */
+  businessName?: string;
+  businessVersion?: string;
+  /** The latest BrowserDo on npm, once a check has answered; may be this one. */
+  latestVersion?: string;
+  /** How to get it while it is newer, by the browser's interface language; en always there. */
+  updateHow?: Record<string, string>;
+}
 
 /** How to find the browser again after it restarts: it comes back on a new port. */
 export interface Rediscovery {
@@ -40,6 +61,13 @@ export interface Rediscovery {
   ensureRunning: () => Promise<number>;
 }
 
+/**
+ * When the tool call being served began. A browser lost after that was closed during the call,
+ * most likely by the person: the call's later commands (closing the tabs it opened, the next look
+ * of a wait) must not start it again. The next call does.
+ */
+export const callBegan = new AsyncLocalStorage<number>();
+
 export class CdpClient {
   private ws: WebSocket | null = null;
   private commandId = 0;
@@ -51,6 +79,11 @@ export class CdpClient {
   /** Whether the connected browser is new enough; checked on every connection. */
   private version: VersionVerdict | null = null;
   private updatePageOpened = false;
+  private clientInfo: ClientInfo | null = null;
+  /** The parameters browserSetClientInfo takes on this connection, once a refusal has listed them. */
+  private clientInfoTakes: Set<string> | null = null;
+  /** One telling at a time, so the browser gets them in order and a refusal is learnt before the next. */
+  private telling: Promise<void> = Promise.resolve();
 
   constructor(
     private host: string,
@@ -83,8 +116,49 @@ export class CdpClient {
       });
   }
 
+  /** Who is on this connection, for the browser's chrome://dashboard; told again on every connection. */
+  setClientInfo(info: ClientInfo): void {
+    this.clientInfo = info;
+    if (this.isConnected) this.tellClientInfo();
+  }
+
+  private tellClientInfo(): void {
+    this.telling = this.telling.then(() => this.tellClientInfoOnce());
+  }
+
+  /**
+   * A failure is only logged: nothing depends on it. A browser older than one of the parameters
+   * refuses the whole command, listing the ones it takes: told again with only those, and with
+   * only those for the rest of this connection.
+   */
+  private async tellClientInfoOnce(): Promise<void> {
+    if (!this.clientInfo || !this.ws) return;
+    const takenOf = (all: object) =>
+      Object.fromEntries(Object.entries(all).filter(([name]) => this.clientInfoTakes?.has(name) ?? true));
+    const tell = (info: object) =>
+      this.send("Embiody.browserSetClientInfo", info).then(
+        () => null,
+        (error) => {
+          void appendDebugLog("cdp", "browserSetClientInfo refused", { error: String(error) });
+          return String(error);
+        },
+      );
+    const sent = takenOf(this.clientInfo);
+    const refusal = await tell(sent);
+    const takes = refusal && /Its parameters: ([^.]*)\./.exec(refusal)?.[1];
+    if (!takes) return;
+    this.clientInfoTakes = new Set(takes.split(", "));
+    const fewer = takenOf(sent);
+    if (Object.keys(fewer).length < Object.keys(sent).length) await tell(fewer);
+  }
+
   get isConnected(): boolean {
     return this.connected && this.ws !== null;
+  }
+
+  /** The connected browser's Embiody version, when it is one BrowserDo works with. */
+  get browserVersion(): string | undefined {
+    return this.version?.ok ? this.version.version : undefined;
   }
 
   /** Why the connected browser cannot be used (too old, version unreadable), or null. */
@@ -103,6 +177,10 @@ export class CdpClient {
     timeoutMs?: number,
   ): Promise<any> {
     let why: string | null = null;
+    const began = callBegan.getStore();
+    if (!this.isConnected && began !== undefined && this.lostAt >= began) {
+      throw new Error("CDP not connected: the browser was closed during this call; the next call starts it again");
+    }
     if (!this.isConnected && this.rediscovery) why = await this.recover();
     if (!this.connected || !this.ws) {
       throw new Error(why ? `CDP not connected: ${why}` : "CDP not connected");
@@ -115,7 +193,10 @@ export class CdpClient {
       }
       throw new BrowserVersionError(this.version.message);
     }
-    return this.send(method, params, commandTimeoutMs(method, timeoutMs));
+    const reply = await this.send(method, params, commandTimeoutMs(method, timeoutMs));
+    // Here, not where the reply arrives: the tool call that sent it is the one to tell.
+    if (method.startsWith("Embiody.")) unknownFields(unknownReplyFields(method.slice("Embiody.".length), reply));
+    return reply;
   }
 
   private send(method: string, params?: object, timeoutMs?: number): Promise<any> {
@@ -128,7 +209,7 @@ export class CdpClient {
         reject(new Error(`CDP command timeout: ${method}`));
       }, timeoutMs ?? CDP_COMMAND_TIMEOUT_MS);
 
-      this.pending.set(id, { resolve, reject, timer });
+      this.pending.set(id, { resolve, reject, timer, method });
       this.ws!.send(message);
     });
   }
@@ -183,7 +264,8 @@ export class CdpClient {
 
   private connectWebSocket(url: string): Promise<void> {
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(url);
+      // A browser that accepts the connection but never answers would hold every caller.
+      const ws = new WebSocket(url, { handshakeTimeout: 10_000 });
 
       ws.on("open", () => {
         // Two attempts can race (a background retry and a command's recovery); keep the first.
@@ -195,7 +277,9 @@ export class CdpClient {
         }
         this.ws = ws;
         this.connected = true;
+        this.clientInfoTakes = null;
         console.error(`CDP connected to ${url}`);
+        this.tellClientInfo();
         resolve();
       });
 
@@ -229,7 +313,8 @@ export class CdpClient {
         if (msg.error) {
           // "Invalid parameters" says which one, and why, only in data.
           const data = typeof msg.error.data === "string" && msg.error.data ? `: ${msg.error.data}` : "";
-          pending.reject(new Error(`${msg.error.message || "CDP error"}${data}`));
+          const text = `${msg.error.message || "CDP error"}${data}`;
+          pending.reject(new Error(this.version?.ok && pending.method.startsWith("Embiody.") ? withUpdateNote(text, this.version.version) : text));
         } else {
           pending.resolve(msg.result);
         }
@@ -249,7 +334,11 @@ export class CdpClient {
     }
   }
 
+  /** When the connection last dropped. */
+  private lostAt = 0;
+
   private scheduleReconnect(): void {
+    this.lostAt = Date.now();
     this.clearReconnectTimer();
     console.error("CDP disconnected, reconnecting in 3s...");
     this.reconnectTimer = setTimeout(() => {

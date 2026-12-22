@@ -1,26 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  collectEmsnLines,
+  collectEmsn,
   renderAnnotatedContent,
+  renderFocus,
   renderPagePosition,
 } from "./annotated_content.js";
 import { CdpClient } from "./cdp-client.js";
 import {
+  blocksTab,
+  DownloadStarted,
   PopupInfo,
   TabInfo,
   TabSnapshot,
   TabSnapshotFailure,
   WindowInfo,
-} from "./runtime_types.js";
+} from "./browser_types.js";
 import {
   CDP_COMMAND_TIMEOUT_MS,
   SAVE_SNAPSHOTS,
   SNAPSHOT_DIR,
-  SNAPSHOT_RETURN_IMAGE,
   SNAPSHOT_TIMEOUT_MS,
 } from "./config.js";
 import { appendDebugLog } from "./logger.js";
+import { unknownValue } from "./unknown_values.js";
 
 /**
  * The fine-grained action layer: one ordinary async function per action — validate, call CDP,
@@ -41,7 +44,7 @@ export type { TabInfo, WindowInfo };
 export interface ActionResult {
   ok: boolean;
   text: string;
-  /** May carry structured extras such as a new window/tab id or the landed url, for the runtime to update its working target. */
+  /** Structured extras, such as a new window or tab id or the landed url. */
   data?: Record<string, unknown>;
 }
 
@@ -52,6 +55,8 @@ interface NavigationReply {
   title?: string;
   url?: string;
   loadStatus?: string;
+  /** browserNavigate only: the download the URL turned into. */
+  download?: { id?: string; fileName?: string };
 }
 
 function resultError(result: any, fallback: string): string {
@@ -60,6 +65,20 @@ function resultError(result: any, fallback: string): string {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * For a command that acts on the page and got no answer: it may have acted all the same, and the
+ * usual reason it hangs is a page dialog. Done again, a click would land twice.
+ */
+function failedWith(message: string): string {
+  return `${message.replace(/\.+$/, "")}.${noAnswer(message)}`;
+}
+
+function noAnswer(message: string): string {
+  return /CDP command timeout|CDP not connected|connection closed|socket/i.test(message)
+    ? " It may have taken effect anyway, or a page dialog (alert, confirm) is holding the tab: take a snapshot before doing it again."
+    : "";
 }
 
 /**
@@ -83,7 +102,9 @@ interface HumanPrompt {
 
 function humanPrompt(result: any): HumanPrompt | undefined {
   const p = result?.extraInfo?.humanPrompt;
-  return typeof p?.outcome === "string" ? p : undefined;
+  if (typeof p?.outcome !== "string") return undefined;
+  if (!Object.hasOwn(OUTCOMES, p.outcome)) unknownValue("humanPrompt.outcome", p.outcome);
+  return p;
 }
 
 const OUTCOMES: Record<string, string> = {
@@ -206,9 +227,6 @@ function isTargetError(
  * number from the previous batch does not point at a nonexistent element, it points at **a
  * different** element. So without it the call must not be sent — it would either be refused
  * with InvalidParams or, worse, really click something else on an older kernel.
- *
- * The wording is for an outside agent; browser_run_task rewrites it into its own terms
- * (see isMissingSnapshotId).
  */
 function requireSnapshotId(
   action: string,
@@ -223,10 +241,6 @@ function requireSnapshotId(
 }
 
 const MISSING_SNAPSHOT_ID = "No snapshotId";
-
-export function isMissingSnapshotId(text: string): boolean {
-  return text.startsWith(MISSING_SNAPSHOT_ID);
-}
 
 /**
  * The wait milestones accepted on the request side. Note the spellings differ from the
@@ -252,9 +266,55 @@ function withWaitParams(
     Number.isFinite(params.timeoutMs) &&
     params.timeoutMs > 0
   ) {
-    payload.timeoutMs = params.timeoutMs;
+    payload.timeoutMs = whole(params.timeoutMs);
   }
   return payload;
+}
+
+/** The connection waits this much past the kernel's own deadline before giving up on a reply. */
+const CDP_MARGIN_MS = 5000;
+
+/** The kernel's own wait when no timeoutMs is sent. */
+const KERNEL_WAIT_MS = 10000;
+
+/** How a navigation waited: what was asked for, the limit, and how long it took. */
+interface NavigationWait {
+  waitUntil?: string;
+  timeoutMs: number;
+  elapsedMs: number;
+}
+
+/** Send a navigation command. The connection outwaits the kernel's own deadline: giving up first would lose the reply, and with it a new tab's id. */
+async function sendNavigation(
+  cdp: CdpClient,
+  method: string,
+  payload: Record<string, unknown>,
+): Promise<{ reply: NavigationReply; wait: NavigationWait }> {
+  const own = typeof payload.timeoutMs === "number" ? payload.timeoutMs : 0;
+  const began = Date.now();
+  const reply: NavigationReply = await cdp.sendCommand(method, payload, Math.max(CDP_COMMAND_TIMEOUT_MS, own + CDP_MARGIN_MS));
+  const waitUntil = typeof payload.waitUntil === "string" ? payload.waitUntil : undefined;
+  return { reply, wait: { waitUntil, timeoutMs: own || KERNEL_WAIT_MS, elapsedMs: Date.now() - began } };
+}
+
+/** How far each arrival goes, so a reply short of the waitUntil asked for can be told apart. */
+const ARRIVAL_RANK: Record<string, number> = { committed: 0, titled: 1, firstPaint: 2, loaded: 3 };
+const ASKED_RANK: Record<string, number> = { commit: 0, title: 1, firstPaint: 2, load: 3 };
+
+/**
+ * Why the arrival is short of firstPaint or load, when the wait ran out for it (came back within
+ * 500 ms of timeoutMs): "done (loadStatus=firstPaint)" alone reads as if waitUntil was ignored.
+ * Title stops at 500 ms by design, and a back or forward inside the page stops at committed at
+ * once; neither is said.
+ */
+function shortOfAsked(loadStatus: string, wait: NavigationWait | undefined): string {
+  if (!wait?.waitUntil || ASKED_RANK[wait.waitUntil] === undefined) return "";
+  if (ASKED_RANK[wait.waitUntil] < 2 || ARRIVAL_RANK[loadStatus] >= ASKED_RANK[wait.waitUntil]) return "";
+  if (wait.elapsedMs < wait.timeoutMs - 500) return "";
+  const what = wait.waitUntil === "load"
+    ? "the page to finish loading (the load event); something on it, such as an image, a script or an ad, was still loading"
+    : "the page to draw something; it had drawn nothing";
+  return `. It waited the whole ${wait.timeoutMs} ms for ${what}. What has arrived can be used: take a snapshot to see it`;
 }
 
 /**
@@ -288,6 +348,7 @@ function describeNavigation(
   intent: string,
   reply: NavigationReply,
   fallbackTarget: { windowId?: string; tabId?: string },
+  wait?: NavigationWait,
 ): ActionResult {
   const loadStatus = String(reply?.loadStatus ?? "");
   const url = reply?.url ? String(reply.url) : "";
@@ -300,6 +361,15 @@ function describeNavigation(
     loadStatus,
   };
 
+  // A URL that turns into a download did what it was opened for; the tab stays where it was.
+  const download = readDownloads([reply?.download])[0];
+  if (download) {
+    return {
+      ok: true,
+      text: `${intent}: the URL is a download, not a page: "${download.fileName}" (download id ${download.id}); browser_list_downloads shows where it is saved and whether it finished. The tab stays at ${url || "an unknown address"}`,
+      data: { ...data, download },
+    };
+  }
   if (loadStatus === "failed") {
     return {
       ok: false,
@@ -310,14 +380,14 @@ function describeNavigation(
   if (loadStatus === "timeout") {
     return {
       ok: false,
-      text: `${intent} timed out (loadStatus=timeout): nothing committed before the deadline and where it stopped is unknown. Next round you must confirm the real page state from a fresh snapshot`,
+      text: `${intent} timed out (loadStatus=timeout): nothing committed before the deadline and where it stopped is unknown. Take a fresh snapshot to see where the page really is`,
       data,
     };
   }
   if (loadStatus === "formResubmission") {
     return {
       ok: false,
-      text: `${intent} was not performed (loadStatus=formResubmission): this page was reached by submitting a form, and reloading would send it again (possibly a second order, a second charge), so the kernel did nothing and the tab is unchanged. If you are sure resubmitting here is safe, call again with resubmitForm=true; if not, take another route with browserNavigate`,
+      text: `${intent} was not performed (loadStatus=formResubmission): this page was reached by submitting a form, and reloading would send it again (possibly a second order, a second charge), so the kernel did nothing and the tab is unchanged. If the form was a search, a filter or a query (sending it again only asks again), reload with resubmitForm: true. If it placed an order, paid, sent or posted something, do not: take a snapshot to see whether it went through, and ask the person when unsure`,
       data,
     };
   }
@@ -329,6 +399,7 @@ function describeNavigation(
     };
   }
   if (!ARRIVED_LOAD_STATUSES.has(loadStatus)) {
+    unknownValue("loadStatus", loadStatus);
     return {
       ok: false,
       text: `${intent} gave an unreadable result: the kernel returned loadStatus=${loadStatus}, which this project does not recognise, so whether it arrived cannot be decided. Go by the next screenshot and do not assume success`,
@@ -341,7 +412,7 @@ function describeNavigation(
   // the model must see the real one.
   return {
     ok: true,
-    text: `${intent} done (loadStatus=${loadStatus}): landed at ${url || "unknown"}${title ? ` (${title})` : ""}`,
+    text: `${intent} done (loadStatus=${loadStatus}): landed at ${url || "unknown"}${title ? ` (${title})` : ""}${shortOfAsked(loadStatus, wait)}`,
     data,
   };
 }
@@ -365,6 +436,8 @@ export async function browserGetWindowInfo(
     windowState: String(win?.windowState ?? ""),
     // The protocol calls an agent tab a "ghost" tab.
     hasAgentTab: !!win?.hasGhostTab,
+    profile: typeof win?.profile === "string" ? win.profile : undefined,
+    incognito: !!win?.incognito,
     tabs: (Array.isArray(win?.tabs) ? win.tabs : []).map(
       (tab: any): TabInfo => ({
         tabId: String(tab?.tabId ?? ""),
@@ -392,11 +465,68 @@ function readPopups(raw: unknown): PopupInfo[] {
       message:
         typeof p.message === "string" && p.message ? p.message : undefined,
       title: typeof p.title === "string" && p.title ? p.title : undefined,
+      mode: typeof p.mode === "string" && p.mode ? p.mode : undefined,
+      control: typeof p.control === "string" && p.control ? p.control : undefined,
+      accept: Array.isArray(p.accept) ? p.accept.map((a) => String(a)) : undefined,
+      suggestedName:
+        typeof p.suggestedName === "string" && p.suggestedName ? p.suggestedName : undefined,
+      pageCanWrite: p.pageCanWrite === true ? true : undefined,
+      dialogType: typeof p.dialogType === "string" && p.dialogType ? p.dialogType : undefined,
+      defaultPrompt: typeof p.defaultPrompt === "string" ? p.defaultPrompt : undefined,
       availableActions: Array.isArray(p.availableActions)
         ? p.availableActions.map((a) => String(a))
         : [],
     }))
     .filter((p) => p.type);
+}
+
+/**
+ * What the page alert()ed, by tab, until a snapshot the host reads says it: the browser tells
+ * each only once, and in an agent's tab an alert shows nowhere else. Snapshots for BrowserDo's
+ * own rules (a wait, a find, a read) would otherwise use them up.
+ */
+const pageAlertsUnsaid = new Map<string, { alerts: string[]; dropped: number }>();
+
+function keepPageAlerts(tabId: string, r: any): void {
+  const alerts = Array.isArray(r?.pageAlerts) ? r.pageAlerts.map((a: unknown) => String(a)) : [];
+  const dropped = typeof r?.pageAlertsDropped === "number" ? r.pageAlertsDropped : 0;
+  if (!alerts.length && !dropped) return;
+  const held = pageAlertsUnsaid.get(tabId) ?? { alerts: [], dropped: 0 };
+  pageAlertsUnsaid.set(tabId, { alerts: [...held.alerts, ...alerts], dropped: held.dropped + dropped });
+}
+
+/** The line saying what a tab's page alert()ed since it was last said, then forgotten; none when nothing. */
+export function pageAlertsLine(tabId: string): string[] {
+  const held = pageAlertsUnsaid.get(tabId);
+  pageAlertsUnsaid.delete(tabId);
+  if (!held) return [];
+  const earlier = held.dropped ? ` (${held.dropped} earlier ones not kept)` : "";
+  return [`the page said in alerts since the last look${earlier}: ${held.alerts.map((a) => JSON.stringify(a)).join("; ")}`];
+}
+
+/**
+ * What a tab that gave no numbers still says: a popup over it (a sign-in box on a blank page) and
+ * downloads it started. The browser tells a download only once.
+ */
+function stillSaid(r: any): string {
+  const popups = readPopups(r?.popups).filter(blocksTab);
+  const downloads = readDownloads(r?.downloads);
+  const parts: string[] = [];
+  if (popups.length) {
+    parts.push(`popups blocking this tab: ${JSON.stringify(popups)}; close one with browser_close_popup_bubble, or hand the tab to a person (browser_start_human_control), before snapshotting again`);
+  }
+  if (downloads.length) {
+    parts.push(`downloads started: ${downloads.map((d) => `"${d.fileName}" (id ${d.id})`).join(", ")}; browser_list_downloads shows where each is saved`);
+  }
+  return parts.length ? `. ${parts.join(". ")}` : "";
+}
+
+/** Parse DownloadStarted entries; ones without an id are dropped. */
+function readDownloads(raw: unknown): DownloadStarted[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((d): d is Record<string, unknown> => !!d && typeof d === "object" && !!d.id)
+    .map((d) => ({ id: String(d.id), fileName: String(d.fileName ?? "") }));
 }
 
 /**
@@ -407,11 +537,13 @@ function readPopups(raw: unknown): PopupInfo[] {
  *   dismiss    refused without persisting, but counted — three in a row stop the site asking
  *   ignore     the same, at four
  *
- * Only a permission prompt reads the action (other popups ignore it), and a prompt offers only
- * some of the five. **Which ones is in its availableActions in the snapshot** — the kernel
- * validates and its refusal lists what it does offer.
+ *   accept     OK on a page's own confirm or prompt (pageDialog); dismiss there is Cancel
+ *
+ * A permission prompt offers only some of them. **Which ones is in its availableActions in the
+ * snapshot** — the kernel validates and its refusal lists what it does offer.
  */
 const POPUP_ACTIONS = new Set([
+  "accept",
   "allowonce",
   "allow",
   "deny",
@@ -433,13 +565,15 @@ export function findTab(
 /** Open a new browser window (wrapping Embiody.browserNewWindow). Returns the new windowId/tabId. */
 export async function browserNewWindow(
   cdp: CdpClient,
-  params: { url?: string; hideWindow?: boolean; incognito?: boolean },
+  params: { url?: string; hideWindow?: boolean; incognito?: boolean; profile?: string },
 ): Promise<ActionResult> {
   // hideWindow false (the default) shows the window maximised on screen.
   const result: any = await cdp.sendCommand("Embiody.browserNewWindow", {
     url: params.url,
     hideWindow: params.hideWindow ?? false,
     incognito: params.incognito ?? false,
+    // Not at all when none is asked for: a browser too old for profiles refuses the name.
+    ...(params.profile && { profile: params.profile }),
   });
   if (result?.success === false) {
     return { ok: false, text: `Opening a new window failed: ${resultError(result, "unknown")}` };
@@ -459,6 +593,16 @@ export async function browserNewWindow(
   };
 }
 
+/**
+ * Why an address is no page to open: a javascript: URL runs code in the current page, and the
+ * browser then waits for a page that never comes (seen: 10 s, then "timed out").
+ */
+function scriptNotPage(url: string | undefined): string | undefined {
+  return url && /^\s*javascript:/i.test(url)
+    ? `${url.slice(0, 60)} is a script, not a page address; opening it runs nothing here. Open the page itself, then act on it with the other tools.`
+    : undefined;
+}
+
 /** Navigate the current tab to a URL (wrapping Embiody.browserNavigate; does not open a tab). */
 export async function browserNavigate(
   cdp: CdpClient,
@@ -473,24 +617,28 @@ export async function browserNavigate(
   if (!params.url) {
     return { ok: false, text: "browserNavigate is missing url" };
   }
+  const script = scriptNotPage(params.url);
+  if (script) return { ok: false, text: script };
   const target = requireTarget("browserNavigate", params);
   if (isTargetError(target)) {
     return { ok: false, text: target.error };
   }
 
   let reply: NavigationReply;
+  let wait: NavigationWait;
   try {
-    reply = await cdp.sendCommand(
+    ({ reply, wait } = await sendNavigation(
+      cdp,
       "Embiody.browserNavigate",
       withWaitParams(
         { url: params.url, windowId: target.windowId, tabId: target.tabId },
         params,
       ),
-    );
+    ));
   } catch (error) {
     return { ok: false, text: `Navigation failed: ${errorMessage(error)}` };
   }
-  return withPrompt(describeNavigation(`Navigate to ${params.url}`, reply, target), reply);
+  return withPrompt(describeNavigation(`Navigate to ${params.url}`, reply, target, wait), reply);
 }
 
 /**
@@ -513,10 +661,14 @@ export async function browserAddNewTab(
   if (isTargetError(win)) {
     return { ok: false, text: win.error };
   }
+  const script = scriptNotPage(params.url);
+  if (script) return { ok: false, text: script };
 
   let reply: NavigationReply;
+  let wait: NavigationWait;
   try {
-    reply = await cdp.sendCommand(
+    ({ reply, wait } = await sendNavigation(
+      cdp,
       "Embiody.browserNewTab",
       withWaitParams(
         {
@@ -526,7 +678,7 @@ export async function browserAddNewTab(
         },
         params,
       ),
-    );
+    ));
   } catch (error) {
     return { ok: false, text: `Opening a new tab failed: ${errorMessage(error)}` };
   }
@@ -535,6 +687,7 @@ export async function browserAddNewTab(
     `Open a new tab in window ${win.windowId} (${params.url ?? "about:blank"})`,
     reply,
     { windowId: win.windowId },
+    wait,
   );
   const newTabId = outcome.data?.tabId;
 
@@ -546,7 +699,7 @@ export async function browserAddNewTab(
   if (!outcome.ok && newTabId) {
     return {
       ok: true,
-      text: `${outcome.text}. The tab itself was created (tabId=${newTabId}) and the runtime switched to it, but the page did not load. Give it an address with browserNavigate`,
+      text: `${outcome.text}. The tab itself was created (tabId=${newTabId}), but the page did not load. Give it an address with browser_navigate`,
       data: outcome.data,
     };
   }
@@ -554,7 +707,7 @@ export async function browserAddNewTab(
   if (!newTabId) {
     return {
       ok: false,
-      text: `Opening a new tab gave an unreadable result: the kernel reply carries no tabId (${JSON.stringify(reply).slice(0, 200)}). Take a layout with browserGetWindowInfo to see whether a tab opened`,
+      text: `Opening a new tab gave an unreadable result: the kernel reply carries no tabId (${JSON.stringify(reply).slice(0, 200)}). Call browser_get_window_info to see whether a tab opened`,
       data: outcome.data,
     };
   }
@@ -613,11 +766,13 @@ async function goHistory(
   }
 
   let reply: NavigationReply;
+  let wait: NavigationWait;
   try {
-    reply = await cdp.sendCommand(
+    ({ reply, wait } = await sendNavigation(
+      cdp,
       method,
       withWaitParams({ windowId: target.windowId, tabId: target.tabId }, params),
-    );
+    ));
   } catch (error) {
     // Having no history entry to go to takes this path: the kernel refuses with a ServerError
     // rather than returning a success the caller has to doubt. Translated into something the
@@ -626,7 +781,7 @@ async function goHistory(
     if (/no earlier entry|no later entry|Cannot go (back|forward)/i.test(message)) {
       return {
         ok: false,
-        text: `${intent} failed: this tab has no history entry to move to (${message}). Do not retry; use browserNavigate to go straight to the target URL`,
+        text: `${intent} failed: this tab has no history entry to move to (${message}). Do not retry; use browser_navigate to go straight to the target URL`,
       };
     }
     return { ok: false, text: `${intent} failed: ${message}` };
@@ -634,7 +789,7 @@ async function goHistory(
   // Going back is often a same-document navigation (an anchor, or a history entry the page
   // pushed itself), which does not load, repaint or change the title, so loadStatus is
   // committed — that is a normal arrival, not "only got halfway".
-  return withPrompt(describeNavigation(intent, reply, target), reply);
+  return withPrompt(describeNavigation(intent, reply, target, wait), reply);
 }
 
 /** Reload the current page (wrapping Embiody.browserReload). A form page refuses to resubmit by default; see formResubmission. */
@@ -655,8 +810,10 @@ export async function browserReload(
   }
 
   let reply: NavigationReply;
+  let wait: NavigationWait;
   try {
-    reply = await cdp.sendCommand(
+    ({ reply, wait } = await sendNavigation(
+      cdp,
       "Embiody.browserReload",
       withWaitParams(
         {
@@ -667,7 +824,7 @@ export async function browserReload(
         },
         params,
       ),
-    );
+    ));
   } catch (error) {
     return { ok: false, text: `Reload failed: ${errorMessage(error)}` };
   }
@@ -675,6 +832,7 @@ export async function browserReload(
     `Reload the page${params.bypassCache ? " (bypassing cache)" : ""}`,
     reply,
     target,
+    wait,
   ), reply);
 }
 
@@ -920,6 +1078,8 @@ export async function browserClosePopupBubble(
   params: {
     /** See POPUP_ACTIONS; omitted means dismiss (refuse without writing to the profile, the most conservative one). */
     action?: string;
+    /** What to type into a page's prompt before accept; without it the prompt's own text stands. */
+    promptText?: string;
     windowId?: string;
     tabId?: string;
   },
@@ -935,13 +1095,14 @@ export async function browserClosePopupBubble(
   if (!POPUP_ACTIONS.has(asked.toLowerCase())) {
     return {
       ok: false,
-      text: `The action for browserClosePopupBubble must be one of allowOnce/allow/deny/dismiss/ignore, but got "${asked}". When unsure use dismiss, which refuses without writing to the profile`,
+      text: `The action for browserClosePopupBubble must be one of accept/allowOnce/allow/deny/dismiss/ignore, but got "${asked}". When unsure use dismiss, which refuses without writing to the profile`,
     };
   }
   let result: any;
   try {
     result = await cdp.sendCommand("Embiody.browserClosePopupBubble", {
       action: asked,
+      ...(params.promptText !== undefined ? { promptText: params.promptText } : {}),
       windowId: target.windowId,
       tabId: target.tabId,
     });
@@ -964,7 +1125,10 @@ export async function browserClosePopupBubble(
       data: { closed: false },
     }, result);
   }
-  const applied = appliedAction
+  const dialog = Array.isArray(result.types) && result.types.includes("pageDialog");
+  const applied = appliedAction && dialog
+    ? `; answered the page's dialog with ${appliedAction}`
+    : appliedAction
     ? `; applied ${appliedAction} to the permission bubble${
         /^allow$|^deny$/i.test(appliedAction)
           ? " (this decision **was written into the browser profile** and outlives this task)"
@@ -976,6 +1140,132 @@ export async function browserClosePopupBubble(
     text: `Popup closed${types ? ` (${types})` : ""}${applied}`,
     data: { closed: true, types: result.types, appliedAction },
   }, result);
+}
+
+/** Answer a tab's fileChooser popup (Embiody.browserChooseFiles); refused with the chooser left open. */
+export async function browserChooseFiles(
+  cdp: CdpClient,
+  params: { paths: string[]; windowId?: string; tabId?: string },
+): Promise<ActionResult> {
+  const target = requireTarget("browserChooseFiles", params);
+  if (isTargetError(target)) {
+    return { ok: false, text: target.error };
+  }
+  let result: any;
+  try {
+    result = await cdp.sendCommand("Embiody.browserChooseFiles", { paths: params.paths, ...target });
+  } catch (error) {
+    return { ok: false, text: `Choosing files failed: ${errorMessage(error)}` };
+  }
+  const count = typeof result?.fileCount === "number" ? result.fileCount : 0;
+  // One path, one item: a file, a save location or a folder the page holds as a whole.
+  const text =
+    count === 1 && params.paths.length === 1
+      ? `The page got ${params.paths[0]}`
+      : `The page got ${count} file${count === 1 ? "" : "s"}`;
+  return { ok: true, text, data: { fileCount: count } };
+}
+
+/** Bytes as a person reads them: 980 B, 12 KB, 3.4 MB. */
+function formatSize(bytes: number): string {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let n = bytes;
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) {
+    n /= 1024;
+    i++;
+  }
+  return `${i === 0 || n >= 10 ? Math.round(n) : n.toFixed(1)} ${units[i]}`;
+}
+
+/** List a folder on this computer, or the places to start from (Embiody.browserListFiles). One line per entry. */
+export async function browserListFiles(
+  cdp: CdpClient,
+  params: {
+    path?: string;
+    pattern?: string;
+    types?: string[];
+    sortBy?: string;
+    limit?: number;
+    cursor?: string;
+    showHidden?: boolean;
+  },
+): Promise<ActionResult> {
+  let result: any;
+  try {
+    result = await cdp.sendCommand("Embiody.browserListFiles", params);
+  } catch (error) {
+    return { ok: false, text: `Listing files failed: ${errorMessage(error)}` };
+  }
+  if (Array.isArray(result?.places)) {
+    const lines = result.places.map((p: any) => `${p.name}  ${p.path}`);
+    return { ok: true, text: ["Places to start from:", ...lines].join("\n") };
+  }
+  const entries: any[] = Array.isArray(result?.entries) ? result.entries : [];
+  const lines = entries.map((e) => {
+    if (e.kind !== "file" && e.kind !== "folder") unknownValue("file entry kind", e.kind);
+    const when = String(e.modified ?? "").replace("T", " ").slice(0, 16);
+    const what = e.kind === "folder" ? "folder" : typeof e.size === "number" ? formatSize(e.size) : "";
+    return `${e.name}${e.kind === "folder" ? path.sep : ""}  ${what}  ${when}${e.cloudOnly ? "  online only, downloaded when chosen" : ""}`;
+  });
+  const parts = [`${result?.path ?? params.path}: ${entries.length} entr${entries.length === 1 ? "y" : "ies"}${result?.more ? ", more" : ""}`, ...lines];
+  if (result?.more && result?.cursor) parts.push(`more: pass cursor "${result.cursor}" with the same other parameters for the next page`);
+  if (result?.message) parts.push(`note: ${result.message}`);
+  return { ok: true, text: parts.join("\n") };
+}
+
+const DOWNLOAD_STATES: Record<string, string> = {
+  inProgress: "downloading",
+  complete: "done",
+  failed: "failed",
+  needsConfirmation: "held: the browser warns it may be harmful; only a person can keep or delete it, in the downloads bubble",
+  needsSaveLocation: "waiting for a place to save",
+};
+
+/** Where a download without a path stands; empty when there is nothing to say. */
+function unsavedDownloadNote(d: { state?: string; tabId?: string }): string {
+  switch (d.state) {
+    case "needsSaveLocation":
+      return (
+        `answer its "Save as" file chooser in the snapshot of ${d.tabId ? `tab ${d.tabId}` : "the tab it came from"} ` +
+        "with browser_choose_files; one queued behind another download's shows there once that is answered; " +
+        "on a person's tab the person answers it"
+      );
+    case "inProgress": // for a moment as it starts
+      return "place not settled yet";
+    case "failed":
+      return "not saved";
+    default:
+      return "";
+  }
+}
+
+/** This browser's latest downloads, newest first (Embiody.browserListDownloads). One line per download. */
+export async function browserListDownloads(
+  cdp: CdpClient,
+  params: { limit?: number },
+): Promise<ActionResult> {
+  let result: any;
+  try {
+    result = await cdp.sendCommand("Embiody.browserListDownloads", params);
+  } catch (error) {
+    return { ok: false, text: `Listing downloads failed: ${errorMessage(error)}` };
+  }
+  const downloads: any[] = Array.isArray(result?.downloads) ? result.downloads : [];
+  if (downloads.length === 0) return { ok: true, text: "No downloads" };
+  const lines = downloads.map((d) => {
+    const received = Number(d.receivedBytes ?? 0);
+    const size =
+      d.state === "inProgress" || d.state === "needsSaveLocation"
+        ? `${formatSize(received)} of ${typeof d.totalBytes === "number" ? formatSize(d.totalBytes) : "unknown"}`
+        : formatSize(received);
+    const when = String(d.startTime ?? "").replace("T", " ").slice(0, 16);
+    if (!Object.hasOwn(DOWNLOAD_STATES, d.state)) unknownValue("download state", d.state);
+    const state = Object.hasOwn(DOWNLOAD_STATES, d.state) ? DOWNLOAD_STATES[d.state] : d.state;
+    return [`id ${d.id}`, d.fileName, state, size, when, d.path || unsavedDownloadNote(d)].filter(Boolean).join("  ");
+  });
+  const n = downloads.length;
+  return { ok: true, text: [`${n} latest download${n === 1 ? "" : "s"}, newest first:`, ...lines].join("\n") };
 }
 
 /**
@@ -1017,17 +1307,17 @@ export async function browserStartHumanControl(
   }
   return {
     ok: true,
-    text: "The tab has been handed to a human: the window is in front and the physical keyboard and mouse work. Until it is taken back, everything except snapshots fails; to resume automation you must call browserStopHumanControl first",
+    text: "The tab has been handed to a human: the window is in front and the physical keyboard and mouse work. Until it is taken back, everything on it except snapshots fails. To see when they are done, browser_wait for a text the page shows afterwards (forText, or gone for the sign-in form's text), or take a snapshot now and then; to resume automation call browser_stop_human_control first",
     data: { humanControl: true },
   };
 }
 
 /**
  * Take the tab back and resume automating it (wrapping Embiody.browserStopHumanControl).
- * A handover the agent started (reason=agentRequested) can be ended by the agent; one the
- * person started (reason=userTookOver) is theirs, so they are asked first and success=false if
- * they refuse. That question times out after ten seconds and lets it through — the common case
- * is that nobody is watching (the window was clicked by accident while off screen).
+ * A tab the agent handed over with browserStartHumanControl comes back without asking. Any
+ * other tab the person holds (one they clicked into, or one the agent never touched) is theirs:
+ * they are asked first and success=false if they refuse. That question times out after ten
+ * seconds and lets it through — the common case is that nobody is watching.
  */
 export async function browserStopHumanControl(
   cdp: CdpClient,
@@ -1046,30 +1336,17 @@ export async function browserStopHumanControl(
   } catch (error) {
     return { ok: false, text: `Taking control back failed: ${errorMessage(error)}` };
   }
-  const reason = String(result?.reason ?? "");
   if (!result?.success) {
     const p = humanPrompt(result);
     if (p && (p.outcome === "gaveUp" || p.outcome === "withdrawn")) {
-      return { ok: false, text: `Control was not taken back: ${OUTCOMES[p.outcome]}`, data: { reason, humanPrompt: p } };
+      return { ok: false, text: `Control was not taken back: ${OUTCOMES[p.outcome]}`, data: { humanPrompt: p } };
     }
     return withPrompt({
       ok: false,
-      text: `Taking control back was refused (reason=${reason || "unknown"}): a human took this tab over deliberately and has not given it back. The task cannot continue automatically`,
-      data: { reason },
+      text: "Taking control back was refused: the user did not hand this tab to the agent. The task cannot continue automatically",
     }, result);
   }
-  if (reason === "none") {
-    return {
-      ok: true,
-      text: "This tab was not under human control, so there is nothing to take back",
-      data: { reason },
-    };
-  }
-  return withPrompt({
-    ok: true,
-    text: `Control taken back (the earlier handover came from ${reason === "userTookOver" ? "a human taking over" : "the agent handing over"}); automation can continue`,
-    data: { reason },
-  }, result);
+  return withPrompt({ ok: true, text: "The agent has control of this tab; automation can continue" }, result);
 }
 
 /**
@@ -1078,7 +1355,7 @@ export async function browserStopHumanControl(
  * and validates the hit: a node that is gone, a frame that is gone, something that cannot be
  * scrolled into view, or one covered by another element (including content outside a
  * cross-process iframe) is refused with -32602 rather than pretending to succeed. None of
- * those are retryable; a fresh snapshot next round is needed to pick a new target.
+ * those are retryable; a fresh snapshot is needed to pick a new target.
  */
 export async function browserClick(
   cdp: CdpClient,
@@ -1090,7 +1367,7 @@ export async function browserClick(
     clickCount?: number;
     windowId?: string;
     tabId?: string;
-    /** The id of this batch of numbers, from this round's snapshot of that tab. Required by the kernel, which validates it. */
+    /** The id of the snapshot the numbers come from. Required by the kernel, which validates it. */
     snapshotId?: string;
   },
 ): Promise<ActionResult> {
@@ -1122,16 +1399,16 @@ export async function browserClick(
     tabId: target.tabId,
     snapshotId: batch.snapshotId,
   };
-  if (params.emsn === undefined) {
-    clickPayload.x = params.x;
-    clickPayload.y = params.y;
+  if (params.emsn === undefined && params.x !== undefined && params.y !== undefined) {
+    clickPayload.x = whole(params.x);
+    clickPayload.y = whole(params.y);
   }
 
   let result: any;
   try {
     result = await cdp.sendCommand("Embiody.browserClick", clickPayload);
   } catch (error) {
-    return { ok: false, text: `Click failed: ${errorMessage(error)}` };
+    return { ok: false, text: `Click failed: ${failedWith(errorMessage(error))}` };
   }
   if (!result?.success) {
     return { ok: false, text: `Click failed: ${resultError(result, "the kernel refused the click")}` };
@@ -1178,6 +1455,12 @@ export async function browserInputText(
     replace?: string;
     at?: "start" | "end";
     occurrence?: number;
+    /** How each \n starts a line; left out, it is typed as a character. */
+    newline?: string;
+    /** "type" (default) or "paste"; passed on as given, the kernel refuses what it does not take. */
+    method?: string;
+    /** With method "paste": "text/plain" (default) or "text/html". */
+    format?: string;
   },
 ): Promise<ActionResult> {
   const target = requireTarget("browserInputText", params);
@@ -1205,7 +1488,10 @@ export async function browserInputText(
     replace: params.replace,
     at: params.at,
     occurrence: params.occurrence,
-  }, inputTextTimeoutMs(params.text ?? ""));
+    newline: params.newline,
+    method: params.method,
+    format: params.format,
+  }, params.method === "paste" ? CDP_COMMAND_TIMEOUT_MS : inputTextTimeoutMs(params.text ?? ""));
   if (attempt.error && /CDP command timeout/.test(attempt.error)) {
     // The browser goes on typing after we stop waiting: typing it again would enter it twice.
     return {
@@ -1215,13 +1501,14 @@ export async function browserInputText(
         "take a snapshot and read the field's value, wait with browser_wait while it keeps growing, then go on.",
     };
   }
+  const [failed, done] = params.method === "paste" ? ["Pasting failed", "Text pasted"] : ["Typing failed", "Text typed"];
   if (attempt.error) {
-    return { ok: false, text: `Typing failed: ${attempt.error}` };
+    return { ok: false, text: `${failed}: ${failedWith(attempt.error)}` };
   }
 
   const result = attempt.result;
   if (!result?.success) {
-    return { ok: false, text: `Typing failed: ${resultError(result, "the kernel refused the input")}` };
+    return { ok: false, text: `${failed}: ${resultError(result, "the kernel refused the input")}` };
   }
   // The changed lines as read back, caret marked.
   const edited =
@@ -1229,10 +1516,15 @@ export async function browserInputText(
   return {
     ok: true,
     text: withKernelMessage(
-      `Text typed (clearText=${params.clearText ?? false}, pressEnter=${params.pressEnter ?? false})${edited}`,
+      `${done} (clearText=${params.clearText ?? false}, pressEnter=${params.pressEnter ?? false})${edited}`,
       result,
     ),
   };
+}
+
+/** ControlOrMeta as Control off a Mac, where they are one key: Embiody 0.9.0.5 knows only Control. */
+export function plainControl(key: string, platform: NodeJS.Platform = process.platform): string {
+  return platform === "darwin" ? key : key.replace(/\bControlOrMeta\b/gi, "Control");
 }
 
 /**
@@ -1261,16 +1553,18 @@ export async function browserPressKey(
   if (isTargetError(batch)) {
     return { ok: false, text: batch.error };
   }
+  // The browser answers after the last press: a hundred presses 80ms apart take eight seconds.
+  const presses = params.keys.reduce((n, k) => n + Math.max(1, k.repeatCount ?? 1), 0);
   const attempt = await sendRetryingFocus(cdp, "Embiody.browserPressKey", {
-    keys: params.keys,
-    repeatDelayMs: params.repeatDelayMs,
+    keys: params.keys.map((k) => ({ ...k, key: plainControl(k.key) })),
+    repeatDelayMs: params.repeatDelayMs === undefined ? undefined : whole(params.repeatDelayMs),
     emsn: params.emsn,
     windowId: target.windowId,
     tabId: target.tabId,
     snapshotId: batch.snapshotId,
-  });
+  }, Math.max(CDP_COMMAND_TIMEOUT_MS, presses * (params.repeatDelayMs ?? 80) + CDP_MARGIN_MS));
   if (attempt.error) {
-    return { ok: false, text: `Key press failed: ${attempt.error}` };
+    return { ok: false, text: `Key press failed: ${failedWith(attempt.error)}` };
   }
   const result = attempt.result;
   if (!result?.success) {
@@ -1332,6 +1626,14 @@ export async function browserSelectEditableText(
   }
   const lines = typeof result.selectedText === "string" ? `: ${JSON.stringify(result.selectedText)}` : "";
   return { ok: true, text: withKernelMessage(`Selected${lines}`, result) };
+}
+
+/**
+ * The browser takes points, distances and milliseconds as whole numbers that fit in 32 bits, and
+ * refuses a fraction with a raw "int32 value expected". Past the limit is as far as any.
+ */
+function whole(v: number): number {
+  return Math.max(-0x7fffffff, Math.min(0x7fffffff, Math.round(v)));
 }
 
 /**
@@ -1404,34 +1706,34 @@ export async function browserScroll(
     payload.snapshotId = batch.snapshotId;
     if (params.onEmsn !== undefined) payload.onEmsn = params.onEmsn;
     if (params.onX !== undefined && params.onY !== undefined) {
-      payload.onX = params.onX;
-      payload.onY = params.onY;
+      payload.onX = whole(params.onX);
+      payload.onY = whole(params.onY);
     }
   }
   // Zero distances stay off the wire: an axis not given is an axis not moved.
-  if (params.deltaX) payload.deltaX = params.deltaX;
-  if (params.deltaY) payload.deltaY = params.deltaY;
-  if (params.toX !== undefined) payload.toX = params.toX;
-  if (params.toY !== undefined) payload.toY = params.toY;
+  if (params.deltaX) payload.deltaX = whole(params.deltaX);
+  if (params.deltaY) payload.deltaY = whole(params.deltaY);
+  if (params.toX !== undefined) payload.toX = whole(params.toX);
+  if (params.toY !== undefined) payload.toY = whole(params.toY);
   if (params.repeatCount !== undefined) payload.repeatCount = params.repeatCount;
   if (params.repeatDelayMs !== undefined) {
-    payload.repeatDelayMs = params.repeatDelayMs;
+    payload.repeatDelayMs = whole(params.repeatDelayMs);
   }
-  if (params.speed !== undefined) payload.speed = params.speed;
+  if (params.speed !== undefined) payload.speed = whole(params.speed);
   const repeats = Math.max(1, params.repeatCount ?? 1);
   const timeoutMs =
     params.timeoutMs ??
     (repeats > 1
       ? SCROLL_TIMEOUT_MS + (repeats - 1) * ((params.repeatDelayMs ?? 300) + SCROLL_WHEEL_MS)
       : undefined);
-  if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
+  if (timeoutMs !== undefined) payload.timeoutMs = whole(timeoutMs);
 
   let result: any;
   try {
     result = await cdp.sendCommand(
       "Embiody.browserScroll",
       payload,
-      Math.max(CDP_COMMAND_TIMEOUT_MS, (timeoutMs ?? SCROLL_TIMEOUT_MS) + SCROLL_CDP_MARGIN_MS),
+      Math.max(CDP_COMMAND_TIMEOUT_MS, (timeoutMs ?? SCROLL_TIMEOUT_MS) + CDP_MARGIN_MS),
     );
   } catch (error) {
     // A deadline reached mid-way leaves the page wherever the wheels got it.
@@ -1445,8 +1747,8 @@ export async function browserScroll(
     return { ok: false, text: `Scroll failed: ${resultError(result, "the kernel refused the scroll")}` };
   }
   const how = hasTo
-    ? `to [X:${params.toX ?? "unchanged"}, Y:${params.toY ?? "unchanged"}]`
-    : `by [X:${params.deltaX ?? 0}px, Y:${params.deltaY ?? 0}px]${repeats > 1 ? ` x${repeats}` : ""}`;
+    ? `to [X:${payload.toX ?? "unchanged"}, Y:${payload.toY ?? "unchanged"}]`
+    : `by [X:${payload.deltaX ?? 0}px, Y:${payload.deltaY ?? 0}px]${repeats > 1 ? ` x${repeats}` : ""}`;
   const where = params.onEmsn !== undefined
     ? ` at emsn=${params.onEmsn}`
     : params.onX !== undefined
@@ -1454,7 +1756,8 @@ export async function browserScroll(
       : "";
   // The reply carries no position by design: where it landed is read from the next snapshot.
   // A delta is what was sent, not what moved: the kernel's note says when the page took some or all of it.
-  const done = hasTo ? `Scrolled ${how}${where}` : `Scroll ${how}${where} sent, now at rest`;
+  // A destination past the end stops at the end, so "to Y:999999" says nothing of where it is.
+  const done = hasTo ? `Scroll ${how}${where} sent, now at rest; the next snapshot's page position says where it stopped` : `Scroll ${how}${where} sent, now at rest`;
   return { ok: true, text: withKernelMessage(done, result) };
 }
 
@@ -1462,8 +1765,6 @@ export async function browserScroll(
 const SCROLL_TIMEOUT_MS = 7000;
 /** Room per extra wheel of a repeated scroll; one wheel and its settling measured 0.3-1.6 s. */
 const SCROLL_WHEEL_MS = 2000;
-/** The connection waits this much past the kernel's own deadline before giving up on a reply. */
-const SCROLL_CDP_MARGIN_MS = 5000;
 
 /** One coordinate of a pair given without the other. Dropping it silently would aim somewhere the caller never asked for. */
 function halfAPoint(a: number | undefined, b: number | undefined): boolean {
@@ -1512,8 +1813,8 @@ export async function browserMove(
   };
   if (params.emsn !== undefined) payload.emsn = params.emsn;
   if (params.x !== undefined && params.y !== undefined) {
-    payload.x = params.x;
-    payload.y = params.y;
+    payload.x = whole(params.x);
+    payload.y = whole(params.y);
   }
 
   let result: any;
@@ -1603,25 +1904,25 @@ export async function browserDrag(
   };
   if (params.emsn !== undefined) payload.emsn = params.emsn;
   if (params.x !== undefined && params.y !== undefined) {
-    payload.x = params.x;
-    payload.y = params.y;
+    payload.x = whole(params.x);
+    payload.y = whole(params.y);
   }
   if (params.toEmsn !== undefined) payload.toEmsn = params.toEmsn;
   if (toPoint) {
-    payload.toX = params.toX;
-    payload.toY = params.toY;
+    payload.toX = whole(params.toX!);
+    payload.toY = whole(params.toY!);
   }
-  if (params.dx !== undefined) payload.dx = params.dx;
-  if (params.dy !== undefined) payload.dy = params.dy;
+  if (params.dx !== undefined) payload.dx = whole(params.dx);
+  if (params.dy !== undefined) payload.dy = whole(params.dy);
   if (params.button !== undefined) payload.button = params.button;
-  if (params.holdMs !== undefined) payload.holdMs = params.holdMs;
-  if (params.settleMs !== undefined) payload.settleMs = params.settleMs;
+  if (params.holdMs !== undefined) payload.holdMs = whole(params.holdMs);
+  if (params.settleMs !== undefined) payload.settleMs = whole(params.settleMs);
 
   let result: any;
   try {
     result = await cdp.sendCommand("Embiody.browserDrag", payload);
   } catch (error) {
-    return { ok: false, text: `Drag failed: ${errorMessage(error)}` };
+    return { ok: false, text: `Drag failed: ${failedWith(errorMessage(error))}` };
   }
   if (!result?.success) {
     return { ok: false, text: `Drag failed: ${resultError(result, "the kernel refused the drag")}` };
@@ -1635,7 +1936,7 @@ export async function browserDrag(
   };
 }
 
-/** Wait (for a page transition or load, giving the page time before the next round of observation). durationMs defaults to 2000, clamped to 100-10000. */
+/** Wait (for a page transition or load, giving the page time before the next snapshot). durationMs defaults to 2000, clamped to 100-10000. */
 export async function browserWait(
   _cdp: CdpClient,
   params: { durationMs?: number },
@@ -1697,9 +1998,8 @@ export interface SnapshotRequest {
  * Capture a batch of tabs in one call (wrapping Embiody.browserTakeSnapshot): a targets tree in,
  * a windows[].tabs[] tree out, matched by position.
  *
- * The raw image follows SNAPSHOT_RETURN_IMAGE (on by default; config.ts says why). The annotated
- * image is asked for unless a target sets image: false, and either one makes the kernel take
- * the screenshot.
+ * The annotated image is asked for unless a target sets image: false. The raw one only when
+ * snapshots are saved: no tool returns it, and the browser encodes and sends it for nothing.
  *
  * Throws only when the reply cannot be matched to the request, or no target has a usable id; a
  * request the kernel refuses whole (a window or tab twice) is deduplicated here first.
@@ -1710,7 +2010,6 @@ export async function takeSnapshots(
     targets: SnapshotRequest[];
     /** A per-tab deadline; the configured value is used when absent. Reaching it is not a failure — see the note in config. */
     timeoutMs?: number;
-    round?: number;
   },
 ): Promise<SnapshotBatchResult> {
   // A window may appear once and a tab may appear once, or the kernel refuses the **whole**
@@ -1737,14 +2036,14 @@ export async function takeSnapshots(
       windowId,
       tabs: tabs.map((t) => ({
         tabId: t.tabId,
-        returnImage: t.image !== false && SNAPSHOT_RETURN_IMAGE,
+        returnImage: t.image !== false && SAVE_SNAPSHOTS,
         returnAnnotatedImage: t.image !== false,
         ...(t.long || t.wholePage ? { longSnapshot: true } : {}),
         ...(t.wholePage ? { longTopLeft: WHOLE_PAGE.topLeft, longBottomRight: WHOLE_PAGE.bottomRight } : {}),
         ...(t.href ? { returnHref: true } : {}),
       })),
     })),
-    timeoutMs: params.timeoutMs ?? SNAPSHOT_TIMEOUT_MS,
+    timeoutMs: whole(params.timeoutMs ?? SNAPSHOT_TIMEOUT_MS),
   };
 
   const result: any = await cdp.sendCommand(
@@ -1789,20 +2088,21 @@ export async function takeSnapshots(
         typeof r.message === "string" && r.message.trim()
           ? r.message.trim()
           : undefined;
+      keepPageAlerts(want.tabId, r);
 
       if (r.success === false) {
         failures.push({
           tabId: want.tabId,
           // The kernel is specific here (the renderer crashed / this batch was too large / the
           // tab is gone), and passing that straight to the model beats guessing again.
-          reason: explainSnapshotFailure(want.tabId, message ?? "snapshot failed", readPopups(r.popups)),
+          reason: explainSnapshotFailure(want.tabId, message ?? "snapshot failed", readPopups(r.popups).filter(blocksTab)),
           raw: message ?? "snapshot failed",
           pageType: readPageType(r),
         });
         continue;
       }
 
-      if (SAVE_SNAPSHOTS) saveSnapshotArtifacts(r, params.round, want.tabId);
+      if (SAVE_SNAPSHOTS) saveSnapshotArtifacts(r, want.tabId);
 
       // A snapshotId exists if and only if annotatedContent does (an invariant the pdl states).
       // Missing one means this batch of numbers does not exist at all — using it with
@@ -1814,7 +2114,7 @@ export async function takeSnapshots(
       if (!snapshotId || !annotatedContent) {
         failures.push({
           tabId: want.tabId,
-          reason: `Tab ${want.tabId} got no element numbers this round${message ? `: ${message}` : " (the renderer did not produce annotations before the deadline)"}`,
+          reason: `Tab ${want.tabId} got no element numbers${message ? `: ${message}` : " (the renderer did not produce annotations before the deadline)"}${stillSaid(r)}`,
           raw: message ?? "missing snapshotId",
           pageType: readPageType(r),
         });
@@ -1823,9 +2123,8 @@ export async function takeSnapshots(
 
       // An empty tree counts as a failure. Under heavy load the kernel "succeeds" with a
       // children:[] tree and a 5KB image of an undrawn page, and the 177 bytes of valid JSON slip
-      // past the !annotatedContent check above. Letting it through breaks two gates at once: the
-      // model gets a zero-line list, and the executor's number gate checks allowed.size and lets
-      // everything through when the list is empty.
+      // past the !annotatedContent check above. Let through, the model would get a zero-line list
+      // and every number it tried would be refused as never shown.
       //
       // The message says which kind of empty it is: genuinely no content (never
       // navigated / about:blank) is deterministic, everything else is worth one recapture — a 0KB
@@ -1833,7 +2132,9 @@ export async function takeSnapshots(
       if (isEmptyAnnotatedTree(annotatedContent)) {
         failures.push({
           tabId: want.tabId,
-          reason: explainEmptySnapshot(want.tabId, message),
+          reason: readPopups(r.popups).some(blocksTab)
+            ? `Tab ${want.tabId} shows no elements while a popup is open${stillSaid(r)}`
+            : `${explainEmptySnapshot(want.tabId, message)}${stillSaid(r)}`,
           // Carry the kernel's own words so isDeterministicSnapshotFailure can classify it.
           raw: message ?? "empty element list",
           pageType: readPageType(r),
@@ -1865,13 +2166,13 @@ export async function takeSnapshots(
         pageType: readPageType(r),
         annotatedImage,
         noImageReason,
-        // The raw image is optional: with snapshot.returnImage off the kernel does not capture it at all.
-        image: typeof r.image === "string" && r.image ? r.image : undefined,
         annotatedContent,
         rendered: renderAnnotatedContent(annotatedContent),
         position: renderPagePosition(annotatedContent),
-        emsnLines: collectEmsnLines(annotatedContent),
+        focus: renderFocus(annotatedContent),
+        emsns: collectEmsn(annotatedContent),
         popups: readPopups(r.popups),
+        downloads: readDownloads(r.downloads),
         elapsedMs:
           typeof r.elapsedMs === "number" && Number.isFinite(r.elapsedMs)
             ? r.elapsedMs
@@ -1902,7 +2203,6 @@ export async function takeSnapshot(
     url?: string;
     title?: string;
     timeoutMs?: number;
-    round?: number;
     long?: boolean;
     image?: boolean;
   },
@@ -1923,7 +2223,6 @@ export async function takeSnapshot(
       },
     ],
     timeoutMs: params.timeoutMs,
-    round: params.round,
   });
   const shot = batch.snapshots[0];
   if (!shot) {
@@ -1965,8 +2264,8 @@ function readPageType(entry: any): string | undefined {
 /**
  * What a non-normal pageType means for the caller, or undefined when there is nothing to say.
  *
- * Without this all four kinds look alike — a snapshot came back — and three of them make the
- * obvious next move useless: reading a PDF's text out of a reply that never carries it,
+ * Without this the kinds look alike — a snapshot came back. A PDF is read and filled in its own
+ * way (PDF-PAGE, PDF-LINK, PDF-FIELD); the other two make the obvious next move useless:
  * treating the browser's own error page as the site's content, clicking numbers that went with
  * a dead renderer.
  */
@@ -1974,9 +2273,9 @@ export function describePageType(pageType: string | undefined): string | undefin
   switch (pageType) {
     case "plugin":
       return (
-        "This is a PDF. Only the viewer's own controls are numbered — the document's text and " +
-        "its form fields are not in this reply and no further snapshot will have them. Download " +
-        "it or open the source elsewhere to read it."
+        "This is a PDF: each page is a PDF-PAGE line with its words; its links and form fields " +
+        "are numbered, to click, and browser_input_text fills a field or picks its option. " +
+        "readWholePage reads the pages off the screen."
       );
     case "error":
       return (
@@ -1990,7 +2289,11 @@ export function describePageType(pageType: string | undefined): string | undefin
         "that went with it, so clicking or typing will not reach them. Reload the page and " +
         "photograph it again."
       );
+    case "normal":
+    case undefined:
+      return undefined;
     default:
+      unknownValue("pageType", pageType);
       return undefined;
   }
 }
@@ -2020,7 +2323,7 @@ export function snapshotRetryIsPointless(failure: {
  */
 export function isDeterministicSnapshotFailure(message: string): boolean {
   // "renderer is gone / crashed": the kernel's own prescription is "reload the page and capture
-  // again", not "capture again"; retrying delays that sentence reaching the model by a round.
+  // again", not "capture again"; retrying only delays that sentence reaching the model.
   // **Every empty reply states for itself whether recapturing helps**: the ones
   // that will not help carry "Another snapshot will say the same.", and the ones that will
   // carry "snapshot it again". So this matches that sentence rather than specific page states —
@@ -2046,7 +2349,7 @@ export function explainEmptySnapshot(
   //  a flow reaching and explicitly said not to branch on; if it ever appears it falls through
   //  to "not drawn yet" below, at the cost of one wasted recapture.)
   if (message && /is about:blank/i.test(message)) {
-    return `Tab ${tabId} is a blank page (about:blank) with nothing to act on. Give it an address with browserNavigate before looking at it again`;
+    return `Tab ${tabId} is a blank page (about:blank) with nothing to act on. Give it an address with browser_navigate before looking at it again`;
   }
   return `Tab ${tabId} has no elements yet: the page has drawn nothing so far. Pages built by scripts draw a moment after they load, and a busy machine draws late, so snapshot it again shortly; if it stays empty, the page is empty`;
 }
@@ -2055,7 +2358,7 @@ export function explainEmptySnapshot(
 export function explainSnapshotFailure(tabId: string, message: string, popups: PopupInfo[] = []): string {
   if (/Failed to capture html/i.test(message)) {
     // Only an older build reaches here (since September 2026 the kernel returns an empty snapshot for an empty document rather than an error).
-    return `Tab ${tabId} has nothing to capture, possibly a blank page. Give it an address with browserNavigate before looking at it again`;
+    return `Tab ${tabId} has nothing to capture, possibly a blank page. Give it an address with browser_navigate before looking at it again`;
   }
   // A parameter of the wrong type or a missing one ("Invalid parameters"; an unknown name has
   // its own message since late October 2026, which falls through to the end as is). Almost always a
@@ -2065,29 +2368,22 @@ export function explainSnapshotFailure(tabId: string, message: string, popups: P
     return `Snapshot of tab ${tabId} failed: the kernel rejected the parameters (${message}). This is almost always a protocol shape mismatch rather than a page problem. Check that dist is freshly built (npm run build) and that the browser build matches the pdl version this project targets`;
   }
   if (/No Tab found/i.test(message)) {
-    return `Tab ${tabId} no longer exists, possibly closed. Pick one of the tabs listed in this round layout`;
+    return `Tab ${tabId} no longer exists, possibly closed. browser_get_window_info lists the open tabs`;
   }
   // A failed entry lists what holds the page in its popups (an alert, "Leave site?"); pass them on.
   const held = popups.length > 0 ? ` popups blocking this tab: ${JSON.stringify(popups)}` : "";
   return `Snapshot of tab ${tabId} failed: ${message}${held}`;
 }
 
-function saveSnapshotArtifacts(
-  result: any,
-  round?: number,
-  tabId?: string,
-): void {
+function saveSnapshotArtifacts(result: any, tabId: string): void {
   try {
     if (!fs.existsSync(SNAPSHOT_DIR)) {
       fs.mkdirSync(SNAPSHOT_DIR, { recursive: true });
     }
     const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-    const roundPart = round !== undefined ? `_round${round}` : "";
-    // Include the tabId: a round may capture several tabs, and without it they overwrite each other.
-    const tabPart = tabId ? `_tab${tabId}` : "";
-    const prefix = path.join(SNAPSHOT_DIR, `${timestamp}${roundPart}${tabPart}`);
+    // Include the tabId: one call may capture several tabs, and without it they overwrite each other.
+    const prefix = path.join(SNAPSHOT_DIR, `${timestamp}_tab${tabId}`);
 
-    // image is present when SNAPSHOT_RETURN_IMAGE asked for it.
     if (result.image) {
       const buf = Buffer.isBuffer(result.image)
         ? result.image

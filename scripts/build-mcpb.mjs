@@ -32,7 +32,7 @@ await build({
   target: "node20",
   // The bundled CommonJS dependencies (express, ws) call require.
   banner: { js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);" },
-  define: { "process.env.BROWSERDO_CHANNEL": JSON.stringify(channel) },
+  define: { "process.env.BROWSERDO_CHANNEL": JSON.stringify(channel), "process.env.BROWSERDO_PACKAGING": JSON.stringify("mcpb") },
   logLevel: "warning",
 });
 
@@ -43,10 +43,10 @@ const manifest = {
   name: "browserdo",
   display_name: "BrowserDo",
   version: pkg.version,
-  description: "Lets your AI agent read pages and act in Embiody, a Windows browser, while you keep using your PC.",
+  description: "Lets your AI agent read pages and act in Embiody, a browser for Windows and Mac, while you keep using your computer.",
   long_description:
-    "BrowserDo connects Claude to Embiody, a Windows browser built for AI agents. The agent works in its own " +
-    "tabs in the background while you keep using your PC, and you can watch or take over at any time. " +
+    "BrowserDo connects Claude to Embiody, a browser for Windows and Mac built for AI agents. The agent works in its own " +
+    "tabs in the background while you keep using your computer, and you can watch or take over at any time. " +
     "On first use BrowserDo downloads and installs the Embiody browser (about 140 MB).",
   author: { name: "Embiody Studio", email: "connect@embiody.com", url: "https://embiody.com" },
   repository: { type: "git", url: "https://github.com/zhaijunlong/browserdo" },
@@ -54,7 +54,7 @@ const manifest = {
   documentation: "https://github.com/zhaijunlong/browserdo#readme",
   support: "https://github.com/zhaijunlong/browserdo/issues",
   license: pkg.license,
-  keywords: ["browser", "browser-automation", "web", "windows", "embiody"],
+  keywords: ["browser", "browser-automation", "web", "windows", "macos", "embiody"],
   icon: "icon.png",
   privacy_policies: ["https://embiody.com/privacy"],
   server: {
@@ -64,7 +64,7 @@ const manifest = {
   },
   tools,
   tools_generated: false,
-  compatibility: { platforms: ["win32"], runtimes: { node: ">=20.0.0" } },
+  compatibility: { platforms: ["win32", "darwin"], runtimes: { node: ">=20.0.0" } },
 };
 writeFileSync(path.join(stage, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
 copyFileSync(path.join(root, "LICENSE"), path.join(stage, "LICENSE"));
@@ -84,7 +84,8 @@ async function listTools() {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const { createMcpServer } = await import(new URL("../dist/server.js", import.meta.url).href);
-  const server = createMcpServer({}, "all", false);
+  // A stand-in client: only the tool list is read, nothing is sent to a browser.
+  const server = createMcpServer({ setClientInfo() {} }, "all", false);
   const client = new Client({ name: "build-mcpb", version: "0" });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(a), client.connect(b)]);

@@ -11,12 +11,17 @@
 //     <emsn> <TAG>[:type] [name] "text" ="value" formats ... hint "grey text" checked/unchecked disabled readonly/aria-readonly
 //     \t<emsn> <TAG>...        one Tab = inside the element on the line above
 //     · [name] "text"          no number: read-only
+//     <emsn> DIV:switch [name] checked   a switch, checkbox or radio, or what has a checked state, with its role when the tag does not say what it is
+//     · DIV:switch [name] checked disabled   a greyed-out control, its role likewise
 //     · "read the [article](#12) here"   a link in a sentence keeps its place, numbered as Markdown writes a link
 //     <emsn> DIV scrollable: 537px more below   a pane that scrolls on its own
 //     ... offscreen / partly offscreen         long snapshot only: not (fully) in the image
+//     ... covered / partly covered             (some of) the words lie under a bar, button or dialog that stays put as the page scrolls
 //     · "text in a closed DETAILS" collapsed   not on screen until the DETAILS is opened
-//     <emsn> SELECT ="now" options "a" "b"     a closed dropdown's choices, for browserInputText
+//     <emsn> SELECT ="now" options "a" "b"     a closed dropdown's choices, or a text field's suggestions, for browserInputText
 //     ... modal / hover-only / also dblclick, drag / not loaded yet   marks from the kernel (F0)
+//     ... selected / current date              the chosen option or day; aria-current (today in a calendar)
+//     picker opened by 12:                     after the page: an open date, time, colour or list picker, its items a Tab in
 //
 // Page text is quoted and numbers are not. A calendar is the worst case — `112 SPAN "16"` is
 // number 112 showing date 16 — and both are one- or two-digit integers, so without the quotes a
@@ -34,7 +39,8 @@ interface RawTextRun {
   repeat_group?: unknown;
   /**
    * `"cut"` the page's style cut it short, `"off_window"` it runs past the window; both carry
-   * full_text. `"unseen"`: what a closed DETAILS holds, no bbox.
+   * full_text. `"unseen"`: what a closed DETAILS holds, no bbox. `"covered"`: under something
+   * pinned to the viewport (a fixed bar, a stuck sticky, a dialog); its bbox is where a click hits the cover.
    */
   visibility?: unknown;
   /**
@@ -116,7 +122,7 @@ export interface RawNode {
    * closes; it is also set where the page only says so (aria-modal, an alertdialog).
    */
   modal?: unknown;
-  /** F0, on a closed SELECT: every option's text, in order. */
+  /** F0, on a closed SELECT, or a text field's suggestions (datalist): every option's text, in order. */
   options?: unknown;
   /** F0: `"declared"`, `"listener"` or `"hover"` (maybe not clickable); absent = sure. */
   certainty?: unknown;
@@ -126,8 +132,16 @@ export interface RawNode {
    * enclosing element handles it.
    */
   actions?: unknown;
+  /** On a slider or spinbutton, or a box standing for one: [min, max]. */
+  range?: unknown;
   /** F0, on an IFRAME: its content did not come back. */
   unread?: unknown;
+  /** On a LABEL: the emsn of the control it clicks. */
+  click_target?: unknown;
+  /** The chosen option or day, or what the page marks aria-selected: true. */
+  selected?: unknown;
+  /** The page's aria-current ("date" on today in a calendar, "page", true). */
+  current?: unknown;
   text_runs?: RawTextRun[];
   children?: RawNode[];
 }
@@ -154,16 +168,39 @@ interface RawRoot extends RawNode {
   /** What was read, in viewport coordinates: the screen, or a long snapshot's region cut to what is there. */
   content_bbox?: unknown;
   current_scroll_chain?: RawChainLink[];
+  /** Where the next key goes (pdl: focus). */
+  focus?: unknown;
+  /** An open picker (a date, time, colour or list control's small window): its items, as the page's. */
+  picker?: RawNode & { opener_emsn?: unknown };
 }
 
 /**
- * Indentation cap.
- *
- * "Depth" here is **how many ancestors carry an emsn**, not DOM depth. Measured, it reaches 2
- * at most; the cap of 3 leaves one level of room, so nesting clickable elements one deeper
- * does not let the indentation grow without bound.
+ * What one rendered line shows, for finding by text (batch_conditions.ts): the page's own
+ * words, never our tags and marks, so a page cannot pass for them nor they for page text.
  */
-const MAX_INDENT = 3;
+export interface LineInfo {
+  /** Tab indent: how many numbered elements it sits in. Not capped: a cap puts what is inside beside it. */
+  depth: number;
+  /** element: a numbered line. named: no number, but a name, value, hint or state. text: words only. */
+  kind: "element" | "named" | "text";
+  /** The line as rendered, indent aside. */
+  line: string;
+  tag?: string;
+  emsn?: number;
+  /** Its words, name and hint. */
+  words: string[];
+  value?: string;
+  /** The value carries the caret: the field being typed in. */
+  typing?: boolean;
+  /** Links in its sentence. */
+  links: { emsn: number; words: string }[];
+  options?: string[];
+  /** On a LABEL: the control a click on it reaches. */
+  clickTarget?: number;
+  disabled?: boolean;
+  /** A scroll pane or a dialog: what it holds is not part of it. */
+  pane?: boolean;
+}
 
 /**
  * A node's children. **Arrays only, and objects only.**
@@ -171,7 +208,7 @@ const MAX_INDENT = 3;
  * This tree comes out of JSON.parse and its shape is not ours to guarantee. If `children` is
  * some other type, or the array holds a null, iterating straight over it is a TypeError — and
  * this renderer's whole stance is that sending the model something verbose beats letting one
- * malformed spot blind the entire round.
+ * malformed spot blind the whole snapshot.
  */
 function childrenOf(node: RawNode): RawNode[] {
   return Array.isArray(node?.children)
@@ -255,6 +292,8 @@ export function effectiveBoxOf(
 
 /** A node's children in reading order. Shared by both traversals, so neither can miss one. */
 function kids(node: RawNode, cache: Map<RawNode, unknown>): RawNode[] {
+  // A PDF page's items come in the document's reading order, as its words do (see piecesOf).
+  if (node.node_name === "PDF-PAGE") return [...childrenOf(node)];
   return readingOrder(childrenOf(node), (c) => effectiveBox(c, cache));
 }
 
@@ -334,16 +373,35 @@ export function sameLine(a: Box, b: Box): boolean {
  * first and last line of text, when box is its element's (padding included). follows: the run
  * of the same text this one carries on from, on the next line.
  */
-type Piece = { text: string; box?: Box; start?: Box; end?: Box; lead?: boolean; trail?: boolean; follows?: Piece };
+type Piece = { text: string; box?: Box; start?: Box; end?: Box; lead?: boolean; trail?: boolean; follows?: Piece; covered?: Covered };
+
+/** How much of a piece lies under a pinned cover. */
+type Covered = "all" | "some";
+
+/** Of pieces with words: all covered, some, or none (undefined). */
+function coveredOf(pieces: readonly Piece[]): Covered | undefined {
+  const worded = pieces.filter((p) => p.text);
+  if (!worded.some((p) => p.covered)) return undefined;
+  return worded.every((p) => p.covered === "all") ? "all" : "some";
+}
+
+/** The line's mark; only when acting, as a reader needs the words, not whether they show. */
+function coverMark(pieces: readonly Piece[]): string {
+  const c = coveredOf(pieces);
+  return c === "all" ? " covered" : c === "some" ? " partly covered" : "";
+}
 
 function pieceOf(t: RawTextRun): Piece {
   const raw = String(rawTextOf(t) ?? "");
-  return { text: textOf(t), box: readBbox(t?.bbox), lead: /^\s/.test(raw), trail: /\s$/.test(raw) };
+  return {
+    text: textOf(t), box: readBbox(t?.bbox), lead: /^\s/.test(raw), trail: /\s$/.test(raw),
+    covered: t?.visibility === "covered" ? "all" : undefined,
+  };
 }
 
 /** One node's runs as pieces in reading order, each line of a wrapped text following the one before. */
-function piecesOf(runs: readonly RawTextRun[]): Piece[] {
-  const pieces = readingOrder(runs, (t) => t.bbox).map(pieceOf);
+function piecesOf(runs: readonly RawTextRun[], inOrder = false): Piece[] {
+  const pieces = (inOrder ? [...runs] : readingOrder(runs, (t) => t.bbox)).map(pieceOf);
   pieces.forEach((p, i) => (p.follows = pieces[i - 1]));
   return pieces;
 }
@@ -357,6 +415,9 @@ function joinMixed(pieces: readonly Piece[]): string {
 
 const squash = (s: string): string => s.replace(/\s+/g, " ").trim();
 
+/** Page text on one line, without control characters: neither can pass for a line or a mark of ours. */
+const clean = (s: string): string => squash(s.replace(/[\u0000-\u001f\u007f-\u009f]/g, " "));
+
 /**
  * One node's runs as painted, unseen ones left out. A run's full_text stands for that run only
  * (hidden words before go on the first run, after on the last), so the runs in order give the
@@ -366,6 +427,13 @@ function shownRuns(runs: readonly RawTextRun[] | undefined): RawTextRun[] {
   return (Array.isArray(runs) ? runs : []).filter(
     (t) => !!t && typeof t === "object" && t.visibility !== "unseen",
   );
+}
+
+/** The pieces of n's text and of its descendants' that have no line of their own (a number, or disabled). */
+function gather(n: RawNode): Piece[] {
+  const out = piecesOf(shownRuns(n.text_runs));
+  for (const c of childrenOf(n)) if (!usable(c.emsn) && !c.disabled) out.push(...gather(c));
+  return out;
 }
 
 /** The text of a node's unseen runs (inside a closed DETAILS), joined; "" when none. */
@@ -385,8 +453,10 @@ function unseenText(n: RawNode): string {
  * does not read "T h i s"; white space the page had between them is kept. Touching is measured
  * between the text, not the elements: two table cells' boxes touch, their words do not. A text
  * wrapped onto the next line gets a space, as English breaks at one, unless Chinese or Japanese
- * meets at the break (a Chinese word broken by the line read with a space in it). A piece
- * painted again over a kept one is dropped; the same text elsewhere is content ("hello" has two l's).
+ * meets at the break (a Chinese word broken by the line read with a space in it). A line the
+ * browser split where a cover starts joins unless the text has white space there, though the
+ * boxes leave a gap: the letter at the edge goes with the run before, whose box stops at the
+ * cover. A piece painted again over a kept one is dropped; the same text elsewhere is content ("hello" has two l's).
  */
 function joinPieces(pieces: readonly Piece[]): string {
   const kept: Piece[] = [];
@@ -399,18 +469,59 @@ function joinPieces(pieces: readonly Piece[]): string {
     const b = p.start ?? p.box;
     const joins =
       prev && !prev.trail && !p.lead && a && b &&
-      (touching(a, b) || (p.follows === prev && !sameLine(a, b) && (CJK_END.test(prev.text.replace(MARKS_END, "")) || CJK_START.test(p.text.replace(MARKS_START, "")))));
+      (touching(a, b) || (coverEdge(prev, p) && sameLine(a, b) && b.x - (a.x + a.w) < 2 * Math.min(a.h, b.h)) ||
+        (p.follows === prev && !sameLine(a, b) && (CJK_END.test(prev.text.replace(MARKS_END, "")) || CJK_START.test(p.text.replace(MARKS_START, "")))));
     out += prev && !joins ? ` ${p.text}` : p.text;
     kept.push(p);
   }
   return out;
 }
 
+/** p carries on prev's text past where a cover starts or ends: the browser split one run there. */
+function coverEdge(prev: Piece, p: Piece): boolean {
+  return p.follows === prev && !prev.covered !== !p.covered;
+}
+
 /** Elements laid out in a line of text rather than as a block of their own. */
 const INLINE = new Set([
   "#text", "A", "ABBR", "B", "BDI", "BDO", "CITE", "CODE", "DATA", "DEL", "DFN", "EM", "FONT", "I", "INS",
-  "KBD", "MARK", "Q", "S", "SAMP", "SMALL", "SPAN", "STRONG", "SUB", "SUP", "TIME", "U", "VAR",
+  "KBD", "MARK", "Q", "S", "SAMP", "SMALL", "SPAN", "STRONG", "SUB", "SUP", "TIME", "U", "VAR", "PDF-LINK",
 ]);
+
+/** A table column: where its cells lie across. */
+type Column = { lo: number; hi: number };
+
+/** The column a cell starts, or else the one that holds its middle, or else the last that starts before it. */
+function columnOf(columns: readonly Column[], box: Box): number {
+  const at = columns.findIndex((c) => Math.abs(c.lo - box.x) <= 2);
+  if (at >= 0) return at;
+  const mid = columnAt(columns, box);
+  if (mid !== undefined) return mid;
+  let last = 0;
+  columns.forEach((c, i) => {
+    if (c.lo <= box.x + 2) last = i;
+  });
+  return last;
+}
+
+/** The column whose cells' span holds the middle of box. */
+function columnAt(columns: readonly Column[], box: Box): number | undefined {
+  const mid = box.x + box.w / 2;
+  const i = columns.findIndex((c) => c.lo <= mid && mid <= c.hi);
+  return i < 0 ? undefined : i;
+}
+
+/** A table cell as the browser gives it. */
+function isCell(n: RawNode): boolean {
+  return n?.node_name === "TD" || n?.node_name === "TH";
+}
+
+/** A table row: the browser gives it no name, only what is in it, a cell at least. */
+function isRow(n: RawNode): boolean {
+  if (!n || typeof n !== "object" || (n.node_name !== undefined && n.node_name !== "TR")) return false;
+  const kids = childrenOf(n);
+  return kids.length >= 2 && kids.some(isCell);
+}
 
 /** Nothing to read or act on: no number, name, text or state, here or below. */
 function silent(n: RawNode): boolean {
@@ -431,7 +542,7 @@ function firstRunBox(n: RawNode): unknown {
 }
 
 function isLink(n: RawNode): boolean {
-  return n.node_name === "A" || n.role === "link";
+  return n.node_name === "A" || n.node_name === "PDF-LINK" || n.role === "link";
 }
 
 /** b starts on a's line, at most a wide space after it (a space is about 20% of the height). */
@@ -450,9 +561,25 @@ const NOTE = /\u0001([^\u0002]*)\u0002/g;
 const LINK_OPEN = "\u0003";
 const LINK_CLOSE = "\u0004";
 const LINK = /\u0003(\d+)\u0004/g;
+const LINK_START = "\u0005";
 // What a link in a sentence adds around its words.
-const MARKS_START = /^\[/;
+const MARKS_START = /^\u0005/;
 const MARKS_END = /(\u0003\d+\u0004|\u0001[^\u0002]*\u0002)+$/;
+/** A link in a sentence, held: its words and number. */
+const LINKED = /\u0005([^\u0005\u0003]*)\u0003(\d+)\u0004/g;
+
+/** Held text as the page has it: no marks of ours. */
+function plain(s: string): string {
+  return squash(s.replace(NOTE, "").replace(LINK, "").replaceAll(LINK_START, ""));
+}
+
+/**
+ * Held text escaped, addresses aside. Escaped once whole rather than run by run, so marks split
+ * over two runs ("[x](" and "#5)") are caught too.
+ */
+function escapeHeld(s: string): string {
+  return s.split(/(\u0001[^\u0002]*\u0002)/).map((p, i) => (i % 2 ? p : escapeMarks(p))).join("");
+}
 
 /**
  * Page text that would read as our marks gets a backslash, as Markdown escapes: "](#12" as
@@ -489,8 +616,8 @@ function overlapShare(a: Box, b: Box): number {
  *
  * Tightening to digits closes a loophole by construction: the renderer records a number by its
  * digits (see renderWithLinks), so an "a3" would render as `a3 SPAN "x"` — visible to the model,
- * used by it, never collected, and then refused by the executor. Visible but unusable is the
- * hardest failure to diagnose.
+ * used by it, never counted as shown, and then refused as a number never shown. Visible but
+ * unusable is the hardest failure to diagnose.
  */
 function usable(v: unknown): string | undefined {
   if (v === undefined || v === null) return undefined;
@@ -503,7 +630,7 @@ function usable(v: unknown): string | undefined {
  * name or title rather than the painted fragment (which may also break mid-word).
  */
 function textOf(t: RawTextRun): string {
-  return escapeMarks(squash(String(rawTextOf(t) ?? "")));
+  return clean(String(rawTextOf(t) ?? ""));
 }
 
 function rawTextOf(t: RawTextRun): unknown {
@@ -511,42 +638,18 @@ function rawTextOf(t: RawTextRun): unknown {
 }
 
 /**
- * Every usable emsn in one annotatedContent.
+ * Every emsn shown to the model in one annotatedContent; undefined when it will not parse.
  *
- * **Deliberately reuses the renderer**, so "the numbers shown to the model" and "the numbers
- * we allow acting on" are always the same set. Separate implementations drift sooner or later
- * — the old bug was exactly that: the renderer missed one place that carried a number while
- * this gate did not.
+ * **Reuses the renderer**, so "the numbers shown" and "the numbers allowed" stay one set.
+ * Unparsed content reaches the model as raw JSON, so there is no shown set to check against:
+ * read back from that text, a line of page text starting "123 " would become the only number
+ * allowed and every real one would be refused.
  */
-export function collectEmsn(raw: unknown): Set<string> {
-  return new Set(collectEmsnLines(raw).keys());
-}
-
-/**
- * Every usable number in one annotatedContent, mapped to its line in the rendered output.
- *
- * The whole line is kept so that **a failure can offer a way out**: when a number is not in
- * the list, the executor hands the model the nearest usable numbers along with their text. In
- * the observed failure the model wanted "Air China" (105) and gave 104, and 104 was a hole in
- * the numbering (the kernel issued 223 numbers across 0-265, with 42 holes). Told only to
- * "pick another" it gave the same 104 twice and then gave up; put `105 SPAN "Air China"` in
- * front of it and it will not.
- */
-export function collectEmsnLines(raw: unknown): Map<string, string> {
-  // On a parse failure return the empty set, **opening the gate rather than locking it**.
-  //
-  // The renderer returns the content unchanged when parsing fails (deliberately: verbose JSON
-  // to the model beats a blank). But scraping raw JSON with a regex is dangerous — if some
-  // line happened to start with "123 " the result would be a single-element set, and **every
-  // real number would then be refused by the executor**. An empty set makes that gate skip
-  // itself (it checks allowed.size), so the broken round can at least still move.
-  //
-  // The renderer hands over the numbers it wrote rather than having them read back out of the
-  // text, where page text could pass for one (a line starting "123 ", a "(#12)" in a sentence).
+export function collectEmsn(raw: unknown): Set<string> | undefined {
   return renderWithLinks(raw).numbers;
 }
 
-/** Parse into a tree; undefined when it will not parse. The renderer and collectEmsn share this one test. */
+/** Parse into a tree; undefined when it will not parse. */
 function parseTree(raw: unknown): RawNode | undefined {
   if (typeof raw === "string") {
     try {
@@ -557,6 +660,22 @@ function parseTree(raw: unknown): RawNode | undefined {
   }
   if (raw && typeof raw === "object") return raw as RawNode;
   return undefined;
+}
+
+/** aria-current as said: "current", or "current date" for a token; "" when absent or false. */
+function currentMark(v: unknown): string {
+  if (v === true || v === "true") return "current";
+  if (typeof v !== "string" || !v || v === "false") return "";
+  return /^[a-z]+$/.test(v) ? `current ${v}` : "current";
+}
+
+/**
+ * A state its line must say, so its words do not fold into a sentence or a row's one line: selected,
+ * or current on a table cell (today in a calendar). aria-current elsewhere marks breadcrumbs and
+ * "you are here" links on any page, and there the sentence matters more than the mark.
+ */
+function marked(n: RawNode): boolean {
+  return n.selected === true || (isCell(n) && !!currentMark(n.current));
 }
 
 /** Whether this entry is a control: it has a value, a hint or a checked state, or is an INPUT, SELECT or TEXTAREA. */
@@ -581,7 +700,7 @@ function isControl(n: RawNode): boolean {
 function describe(n: RawNode, text: string, reading = false): string {
   const parts: string[] = [];
   if (n.label !== undefined && String(n.label).trim()) {
-    parts.push(`[${escapeMarks(String(n.label))}]`);
+    parts.push(`[${escapeMarks(clean(String(n.label)))}]`);
   }
   if (text) parts.push(`"${text}"`);
   // JSON-quoted: an editable area's line breaks would split the line, and
@@ -590,14 +709,18 @@ function describe(n: RawNode, text: string, reading = false): string {
   // An empty editable area (a new mail body) has nothing else to say it takes typing; an
   // empty field's tag already does.
   else if (n.value === "" && !/^(INPUT|SELECT|TEXTAREA)$/.test(String(n.node_name ?? ""))) parts.push('=""');
+  if (!reading && Array.isArray(n.range) && n.range.length === 2) parts.push(`range ${n.range[0]} to ${n.range[1]}`);
   if (!reading) {
     const formats = describeFormats(n.formats);
     if (formats) parts.push(`formats ${formats}`);
   }
   if (n.placeholder !== undefined && String(n.placeholder).trim()) {
-    parts.push(`hint "${escapeMarks(String(n.placeholder))}"`);
+    parts.push(`hint "${escapeMarks(clean(String(n.placeholder)))}"`);
   }
   if (n.checked !== undefined) parts.push(n.checked ? "checked" : "unchecked");
+  if (n.selected === true) parts.push("selected");
+  const current = currentMark(n.current);
+  if (current) parts.push(current);
   if (n.disabled) parts.push("disabled");
   if (!reading && n.readonly === true) parts.push("readonly");
   else if (!reading && n.readonly === "declared") parts.push("aria-readonly");
@@ -607,7 +730,28 @@ function describe(n: RawNode, text: string, reading = false): string {
   return parts.length ? ` ${parts.join(" ")}` : "";
 }
 
-/** Options listed on one SELECT line; the kernel's refusal lists them all when one is missed. */
+const TOGGLE_ROLES = new Set(["switch", "checkbox", "radio", "menuitemcheckbox", "menuitemradio"]);
+
+/**
+ * The tag as printed. What has a checked state (a switch or a checkbox?) and what is disabled (no
+ * number to say it is a control) take their role when the tag does not say what they are: DIV:switch.
+ * BUTTON says it, unless it is a button with a checked state and another role: BUTTON:switch.
+ * A switch, checkbox or radio says its role without a checked state too: the page may not say
+ * whether it is on (TDesign's switch), and it is still one.
+ */
+function shownTag(n: RawNode, tag: string): string {
+  if (typeof n.role !== "string" || !n.role || /^(A|INPUT|SELECT|TEXTAREA)\b/.test(tag)) return tag;
+  if (TOGGLE_ROLES.has(n.role)) return `${tag}:${n.role}`;
+  if (n.checked === undefined && !n.disabled) return tag;
+  if (/^BUTTON\b/.test(tag) && (n.checked === undefined || n.role === "button")) return tag;
+  return `${tag}:${n.role}`;
+}
+
+
+/**
+ * Options listed on one SELECT line; the kernel's refusal lists them all when one is missed.
+ * A text field's suggestions (a datalist) are all listed: a value not among them is typed, not refused.
+ */
 const MAX_OPTIONS = 30;
 
 /** The kernel's F0 marks that matter for acting on a page and not for reading it; the ones about acting on it only with an emsn. */
@@ -617,7 +761,8 @@ function actingMarks(n: RawNode): string[] {
   if (n.unread === true) out.push("not loaded yet");
   if (!usable(n.emsn)) return out;
   if (Array.isArray(n.options) && n.options.length) {
-    const shown = n.options.slice(0, MAX_OPTIONS).map((o) => `"${squash(String(o))}"`);
+    const max = n.node_name === "SELECT" ? MAX_OPTIONS : n.options.length;
+    const shown = n.options.slice(0, max).map((o) => `"${escapeMarks(clean(String(o)))}"`);
     const more = n.options.length - shown.length;
     out.push(`options ${shown.join(" ")}${more > 0 ? ` and ${more} more` : ""}`);
   }
@@ -737,6 +882,47 @@ function roomOf(n: RawNode, chain: ReadonlyMap<string, Room>): Room | undefined 
   };
 }
 
+/** The document's height and the screen's, as the snapshot measured them; undefined from an older browser. */
+export function pageHeights(raw: unknown): { page: number; screen: number } | undefined {
+  const root = parseTree(raw) as RawRoot | undefined;
+  const page = num(root?.page?.height);
+  const screen = num(root?.viewport?.height);
+  return page && screen ? { page, screen } : undefined;
+}
+
+/** One focus entry: {on_emsn} or a description of an element with no number; undefined when neither. */
+function focusTarget(f: unknown): string | undefined {
+  if (!f || typeof f !== "object") return undefined;
+  const o = f as Record<string, unknown>;
+  const n = usable(o.on_emsn);
+  if (n) return n;
+  const tag = typeof o.node_name === "string" ? o.node_name : "";
+  if (!tag) return undefined;
+  const role = typeof o.role === "string" && o.role ? ` (${o.role})` : "";
+  const text = typeof o.text === "string" && o.text ? ` ${JSON.stringify(o.text)}` : "";
+  const label = typeof o.label === "string" && o.label ? ` [${o.label}]` : "";
+  const box = readBbox(o.bbox);
+  const at = box ? ` at ${Math.round(box.x)},${Math.round(box.y)}` : "";
+  return `an element with no number: ${tag}${role}${text}${label}${at}`;
+}
+
+/**
+ * Where the next key press, or typing with no emsn, goes (pdl: focus), as one line; "" from a
+ * browser too old to say.
+ */
+export function renderFocus(raw: unknown): string {
+  const root = parseTree(raw) as RawRoot | undefined;
+  if (!root || !("focus" in root)) return "";
+  const f = root.focus;
+  if (f === null) return "none: keys go to the page (Space scrolls it, Tab starts from the top)";
+  if (f === "page_not_focused") return "the page does not have the keyboard: keys would be dropped";
+  if (f === "frame_unread") return "in a frame this snapshot did not read";
+  const target = focusTarget(f);
+  if (!target) return "";
+  const active = focusTarget((f as Record<string, unknown>).active);
+  return active ? `${target}; the highlighted item, which arrow keys move and Enter picks: ${active}` : target;
+}
+
 /**
  * One paragraph on where this screen sits in the page and what a scroll would move, from the
  * scroll position fields. "" when the snapshot has none of them (an older kernel).
@@ -762,7 +948,7 @@ export function renderPagePosition(raw: unknown): string {
   if (vh && ph) {
     if (ph <= vh + 1) {
       out.push(
-        "The page itself fits the screen and does not scroll; anything more is inside the panes marked scrollable below.",
+        "The page itself does not scroll; panes marked scrollable may.",
       );
     } else {
       const screens = Math.ceil(ph / vh);
@@ -770,8 +956,8 @@ export function renderPagePosition(raw: unknown): string {
       const at = Math.min(screens, Math.max(1, Math.ceil((sy + vh) / vh)));
       const below = Math.round(Math.max(0, ph - sy - vh));
       out.push(
-        `The page is ${Math.round(ph)}px tall and this screen shows ${Math.round(sy)}-${Math.round(sy + vh)} of it ` +
-          `(screen ${at} of ${screens}, one screen = ${Math.round(vh)}px)` +
+        `The page is ${Math.round(ph)}px tall and this screen shows ${Math.round(sy)}-${Math.round(sy + vh)} ` +
+          `(screen ${at} of ${screens})` +
           (below > 0 ? `; ${below}px more below.` : "; this is the bottom."),
       );
     }
@@ -793,10 +979,8 @@ export function renderPagePosition(raw: unknown): string {
       childrenOf(n).forEach(count);
     };
     count(root);
-    out.push(
-      `This round the element list is a long read, not just this screen: ${off} of its ${total} numbered elements are off the image, marked offscreen. ` +
-        "The image still shows this screen only. Act on offscreen elements by emsn, which scrolls them in first.",
-    );
+    // What offscreen means and that such elements are acted on by emsn, the tool and server instructions say.
+    out.push(`Long read: ${off} of ${total} numbered elements are offscreen.`);
   }
 
   const chain = chainOf(root);
@@ -819,7 +1003,7 @@ export function renderPagePosition(raw: unknown): string {
  * Render annotatedContent. The input may be a JSON string or an already-parsed object.
  *
  * On a parse failure the input is **returned unchanged**: verbose JSON to the model beats a
- * blank — with no annotatedContent the round is blind.
+ * blank.
  *
  * `numbers: false` is for reading only (browser_read_pages): no emsn, no "·" marking lines
  * without one, and none of the scroll room or offscreen notes that only matter for acting.
@@ -852,16 +1036,33 @@ export function footnotesIn(text: string): number[] {
  * Render with links as footnotes: `links[n - 1]` is footnote n. Marks rather than inline
  * addresses keep a big menu from pushing the text back, give one address one number however
  * often it appears, and let a caller paging through list only its part's addresses. `[^n]`,
- * because page text often contains `[n]`. `numbers`: each number the text shows, with its line.
+ * because page text often contains `[n]`. `numbers`: each emsn the text shows; undefined when
+ * the input will not parse.
  */
 export function renderWithLinks(
   raw: unknown,
   { numbers = true, links = false }: { numbers?: boolean; links?: boolean } = {},
-): { text: string; links: string[]; numbers: Map<string, string> } {
+): { text: string; links: string[]; numbers?: Set<string>; lines: LineInfo[] } {
   const parsed = parseTree(raw);
-  if (!parsed) return { text: typeof raw === "string" ? raw : "", links: [], numbers: new Map() };
+  if (!parsed) return { text: typeof raw === "string" ? raw : "", links: [], lines: [] };
 
   const lines: string[] = [];
+  const info: LineInfo[] = [];
+  /** A line and what it shows; raw is its text held, unescaped. */
+  const emit = (depth: number, line: string, kind: LineInfo["kind"], n?: RawNode, raw = "", tag?: string): void => {
+    lines.push(`${indent(depth)}${line}`);
+    const value = n?.value !== undefined && String(n.value) ? String(n.value) : undefined;
+    const words = [plain(raw), ...[n?.label, n?.placeholder].filter((v) => v !== undefined).map((v) => clean(String(v)))];
+    info.push({
+      depth, kind, line: "", tag, emsn: kind === "element" && n ? Number(usable(n.emsn)) : undefined,
+      words: words.filter(Boolean), value, typing: value?.includes("\u2038") || undefined,
+      links: [...raw.matchAll(LINKED)].map((m) => ({ emsn: Number(m[2]), words: plain(m[1]) })),
+      options: Array.isArray(n?.options) && usable(n?.emsn) ? n!.options.map((o) => clean(String(o))) : undefined,
+      clickTarget: usable(n?.click_target) ? Number(n!.click_target) : undefined,
+      disabled: !!n?.disabled || undefined,
+      pane: (kind === "element" && n && (isScroller(n) || n.modal === true)) || undefined,
+    });
+  };
   const addresses: string[] = [];
   const footnote = new Map<string, number>();
   // An address's mark is held as NOTE_OPEN address NOTE_CLOSE until the end, so the footnotes
@@ -871,9 +1072,16 @@ export function renderWithLinks(
   const chain = chainRooms(parsed as RawRoot);
   // A container's effective position has to be computed by walking its descendants; cache it so the same subtree is not unioned over and over.
   const boxCache = new Map<RawNode, unknown>();
-  const indent = (d: number) => "\t".repeat(Math.min(d, MAX_INDENT));
+  const indent = (d: number) => "\t".repeat(d);
   /** Nodes whose text went into a line around them, so they get no line of their own. */
   const folded = new Set<RawNode>();
+  /** A PDF page and its entries: their words come in the document's reading order, columns and all. */
+  const inDocOrder = new Set<RawNode>();
+  const findPages = (n: RawNode): void => {
+    if (n?.node_name === "PDF-PAGE") for (const x of [n, ...childrenOf(n)]) inDocOrder.add(x);
+    else for (const c of childrenOf(n)) findPages(c);
+  };
+  findPages(parsed);
 
   /**
    * The pieces of an element that flows in a line of text: inline (a span, bold, a link), with
@@ -881,11 +1089,12 @@ export function renderWithLinks(
    * number as Markdown writes a link (`[words](#30)`), and its address (`[^3]`) after them.
    */
   const inlinePieces = (n: RawNode, inLink = false): Piece[] | undefined => {
-    if (!INLINE.has(String(n.node_name)) || isControl(n) || n.disabled || unseenText(n) || n.modal || n.unread) return undefined;
+    if (!INLINE.has(String(n.node_name)) || isControl(n) || marked(n) || n.disabled || unseenText(n) || n.modal || n.unread) return undefined;
     const emsn = usable(n.emsn);
     const link = isLink(n);
     if (emsn && (!link || inLink)) return undefined;
-    const pieces = piecesOf(shownRuns(n.text_runs));
+    const ordered = inDocOrder.has(n);
+    const pieces = piecesOf(shownRuns(n.text_runs), ordered);
     // A run without a position stands where its element does.
     for (const p of pieces) p.box ??= effectiveBoxOf(n, boxCache);
     let icon = false;
@@ -899,7 +1108,7 @@ export function renderWithLinks(
       pieces.push(...more);
     }
     if (!pieces.length) return undefined;
-    const sorted = readingOrder(pieces, boxArray);
+    const sorted = ordered ? pieces : readingOrder(pieces, boxArray);
     // An icon after the words fills the gap to what follows, which still joins them with no space.
     const [lastBox, whole] = [sorted[sorted.length - 1].box, effectiveBoxOf(n, boxCache)];
     if (icon && lastBox && whole && sameLine(lastBox, whole)) {
@@ -907,11 +1116,11 @@ export function renderWithLinks(
     }
     // A name that says more than the words keeps a line of its own; one that only repeats them
     // ("http://realtor.com" on "realtor.com", a title "Safari (web browser)") need not.
-    const label = n.label !== undefined ? squash(String(n.label)).toLowerCase() : "";
+    const label = n.label !== undefined ? clean(String(n.label)).toLowerCase() : "";
     if (label && !label.includes(joinPieces(sorted).toLowerCase())) return undefined;
     const [first, last] = [sorted[0], sorted[sorted.length - 1]];
     if (emsn && numbers) {
-      first.text = `[${first.text}`;
+      first.text = `${LINK_START}${first.text}`;
       last.text += `${LINK_OPEN}${emsn}${LINK_CLOSE}`;
     }
     const href = hrefOf(n);
@@ -944,6 +1153,10 @@ export function renderWithLinks(
       // testing field presence treats it as an element. A well-formed region has only a bbox
       // and renders the same either way; but the moment it carries something like a label, an
       // entry appears out of nowhere.
+      if (!insideEmsn && childrenOf(node).some(isRow)) {
+        walkTable(node, depth);
+        return;
+      }
       walkChildren(kids(node, boxCache).map((n) => ({ node: n })), depth, insideEmsn);
       return;
     }
@@ -959,7 +1172,10 @@ export function renderWithLinks(
     // All text runs fold into this node's line. **Sort before joining**: a run's arrival order
     // is not its screen order, and joining in array order produces scrambled sentences (85
     // confirmed cases in the old corpus).
-    const own = piecesOf(textRuns);
+    // A PDF page's runs come in the document's reading order; sorting by row would merge the
+    // columns of a two-column page line by line.
+    const inOrder = inDocOrder.has(node);
+    const own = piecesOf(textRuns, inOrder);
 
     let childDepth = depth;
     // A scroller keeps only its own text. Since late September 2026 every scroller is numbered, and folding
@@ -977,6 +1193,8 @@ export function renderWithLinks(
       // its own line, so skip its whole subtree, unless it is a link in a sentence here.
       const collect = (n: RawNode): void => {
         for (const child of childrenOf(n)) {
+          // A disabled control says so on a line of its own: its words are not this element's.
+          if (child.disabled && !usable(child.emsn)) continue;
           if (usable(child.emsn)) {
             // A link inside a link is not a word in its sentence.
             const p = isLink(node) ? undefined : inlinePieces(child);
@@ -997,29 +1215,33 @@ export function renderWithLinks(
         folded.add(l.node);
       }
 
-      const joined = joinMixed(pieces);
-      let rest = describe(node, joined, !numbers);
+      const joined = inOrder ? joinPieces(pieces) : joinMixed(pieces);
+      let rest = describe(node, escapeHeld(joined), !numbers);
+      if (numbers) rest += coverMark(pieces);
       rest += linkSuffix([...hrefs]);
       const room = scroller && numbers ? roomOf(node, chain) : undefined;
       const left = room ? describeRoom(room) : "";
       if (left) rest += ` scrollable: ${left}`;
       if (numbers) {
-        lines.push(`${indent(depth)}${nodeEmsn} ${tag}${rest}`);
+        emit(depth, `${nodeEmsn} ${shownTag(node, tag)}${rest}`, "element", node, joined, tag);
       } else if (rest) {
         // For reading, a bare "svg" or "IMG" says nothing, and "#text" is not a tag a reader needs.
-        lines.push(`${indent(depth)}${tag === "#text" ? rest.trimStart() : `${tag}${rest}`}`);
+        emit(depth, tag === "#text" ? rest.trimStart() : `${shownTag(node, tag)}${rest}`, "element", node, joined, tag);
       }
       childDepth = depth + 1;
-    } else if (!insideEmsn && own.length && !describe(node, "", true) && !(links && hrefOf(node)) &&
+    } else if (!insideEmsn && own.length && (inOrder || !describe(node, "", true)) && !(links && hrefOf(node)) &&
       !isControl(node) && node.modal !== true && node.unread !== true) {
       // Plain text with its inline children (a paragraph and its links, bold words): the runs
       // and the children flow together, so one sentence is one line, not a line per piece.
+      // A PDF page's name ("Page 2 of 59") goes on a line before its words, which flow into its links.
+      const head = inOrder ? describe(node, "", !numbers) : "";
+      if (head) emit(depth, numbers ? `·${head}` : head.trimStart(), "named", node);
       const entries: Entry[] = [...own.map((p) => ({ pieces: [p], shown: node.shown })), ...childrenOf(node).map((n) => ({ node: n }))];
       // By where each one's text starts: a text wrapped over two lines has a box as wide as the
       // paragraph, which would put it first.
       const startOf = (e: Entry): unknown =>
         e.pieces ? boxArray(e.pieces[0]) : (firstRunBox(e.node!) ?? effectiveBox(e.node!, boxCache));
-      walkChildren(readingOrder(entries, startOf), depth, false);
+      walkChildren(inOrder ? entries : readingOrder(entries, startOf), depth, false);
       walkUnseen(node, depth);
       return;
     } else {
@@ -1032,44 +1254,151 @@ export function renderWithLinks(
       // Name, value, hint, checked and disabled go out either way: the roll-up only takes
       // text_runs. A `<label emsn=10><input placeholder="phone">` leaked exactly this way,
       // rendering as a bare `10 LABEL` with the input absent from the prompt.
-      const s = insideEmsn ? "" : joinPieces(own);
-      // With a numbered ancestor, that ancestor's line already carries this address.
-      const ownHref = insideEmsn ? undefined : hrefOf(node);
+      // A disabled control takes the words inside it, as a numbered one does.
+      const pieces = node.disabled ? readingOrder(gather(node), boxArray) : insideEmsn ? [] : own;
+      const s = joinPieces(pieces);
+      // With a numbered ancestor, that ancestor's line already carries this address, but a disabled link's.
+      const ownHref = insideEmsn && !node.disabled ? undefined : hrefOf(node);
       const link = linkSuffix(ownHref ? [ownHref] : []);
-      const rest = describe(node, s, !numbers) + link;
+      const rest = describe(node, escapeHeld(s), !numbers) + (numbers && s ? coverMark(pieces) : "") + link;
       // A dialog's or an unread frame's tag too: "· modal" or "· not loaded yet" alone says
       // nothing about what is meant.
-      const control = isControl(node) || node.modal === true || node.unread === true ? ` ${tag}` : "";
+      const control = isControl(node) || node.disabled || node.modal === true || node.unread === true ? ` ${shownTag(node, tag)}` : "";
       // Nothing but an offscreen mark (a table's empty cells) says nothing.
       if (rest && (describe(node, s, true) || link || (numbers && actingMarks(node).length))) {
-        lines.push(`${indent(depth)}${numbers ? `·${control}${rest}` : `${control}${rest}`.trimStart()}`);
+        emit(depth, numbers ? `·${control}${rest}` : `${control}${rest}`.trimStart(), s && !describe(node, "", true) && !control ? "text" : "named", node, s, tag);
       }
     }
 
     // Children are walked in reading order: arrival order is document order, and a grid's
     // reading order is not its document order (the A B C D / C D A B case in readingOrder).
-    walkChildren(kids(node, boxCache).map((n) => ({ node: n })), childDepth, !scroller && (insideEmsn || !!nodeEmsn));
+    if (node.disabled && !nodeEmsn) childDepth = depth + 1;
+    walkChildren(kids(node, boxCache).map((n) => ({ node: n })), childDepth, !scroller && (insideEmsn || !!nodeEmsn || !!node.disabled));
     walkUnseen(node, childDepth);
+  };
+
+  /**
+   * A table: each row of cells one line, the cells split by " | " and put in their columns. The
+   * browser leaves an empty cell out, and may give a cell as what is inside it (a link, a span),
+   * so the columns come from where the cells of all the rows lie. A row with anything but text
+   * and links in its cells (a button, a field) is walked as any other content.
+   */
+  const walkTable = (table: RawNode, depth: number): void => {
+    const rows = childrenOf(table).filter(isRow);
+    const columns: Column[] = [];
+    // The cells first, by where they start; the narrowest says how wide the column is, as a cell over several is wider.
+    for (const b of rows.flatMap((r) => childrenOf(r).filter(isCell)).map((c) => readBbox(c.bbox)).filter((b): b is Box => !!b && b.w > 2)
+      .sort((p, q) => p.x - q.x)) {
+      const last = columns.at(-1);
+      if (last && b.x - last.lo <= 2) last.hi = Math.min(last.hi, b.x + b.w);
+      else columns.push({ lo: b.x, hi: b.x + b.w });
+    }
+    // What stands in for a cell, outside every column so far: those that overlap make one more column.
+    const extra: Column[] = [];
+    const boxes = rows.flatMap((r) => [
+      ...childrenOf(r).map((c) => effectiveBoxOf(c, boxCache)),
+      ...shownRuns(r.text_runs).map((t) => readBbox(t.bbox)),
+    ]);
+    for (const b of boxes) {
+      if (!b || b.w <= 2 || columnAt(columns, b) !== undefined) continue;
+      const hit = extra.find((c) => b.x < c.hi && b.x + b.w > c.lo);
+      if (hit) [hit.lo, hit.hi] = [Math.min(hit.lo, b.x), Math.max(hit.hi, b.x + b.w)];
+      else extra.push({ lo: b.x, hi: b.x + b.w });
+    }
+    columns.push(...extra);
+    columns.sort((p, q) => p.lo - q.lo);
+    for (const child of kids(table, boxCache)) {
+      if (!isRow(child) || !rowLine(child, columns, depth)) walk(child, depth, false);
+    }
+  };
+
+  /** One row as a line; false when a cell holds more than text and links. */
+  const rowLine = (row: RawNode, columns: Column[], depth: number): boolean => {
+    const slots: string[] = columns.map(() => "");
+    const spanned = new Set<number>();
+    const all: Piece[] = [];
+    const shown: unknown[] = [];
+    // The row's own words (a rank the page's style writes) and its cells, each in its column.
+    const items: Array<{ box?: Box; pieces?: Piece[]; node?: RawNode }> = [
+      ...piecesOf(shownRuns(row.text_runs)).map((p) => ({ box: p.box, pieces: [p] })),
+      ...childrenOf(row).map((n) => ({ box: effectiveBoxOf(n, boxCache), pieces: cellPieces(n), node: n })),
+    ];
+    for (const { box, pieces, node } of items) {
+      if (!pieces) return false;
+      if (!box) continue;
+      const col = columnOf(columns, box);
+      // A cell over several columns takes the first; the rest are not empty cells.
+      for (let c = col + 1; c < columns.length && columns[c].lo < box.x + box.w - 2; c++) spanned.add(c);
+      const text = joinPieces(readingOrder(pieces, boxArray));
+      slots[col] = slots[col] && text ? `${slots[col]} ${text}` : slots[col] || text;
+      all.push(...pieces);
+      // A wrapper with no name says nothing of whether it shows.
+      if (node?.node_name !== undefined) shown.push(node?.shown);
+    }
+    // A row of empty cells says nothing.
+    if (!all.some((p) => p.text)) return true;
+    const said = slots.filter((_, c) => !spanned.has(c)).join(" | ").trimEnd();
+    const emsn = usable(row.emsn);
+    if (emsn && numbers) {
+      // A row that does something on its own (opens the item, shows a card on hover) keeps its number.
+      emit(depth, `${emsn} TR${describe(row, escapeHeld(said), false)}${coverMark(all)}`, "element", row, said, "TR");
+      return true;
+    }
+    const mark = !numbers || !shown.length
+      ? ""
+      : shown.every((v) => v === "no")
+        ? " offscreen"
+        : shown.some((v) => v === "no" || v === "partial")
+          ? " partly offscreen"
+          : "";
+    emit(depth, `${numbers ? "· " : ""}"${escapeHeld(said)}"${mark}${numbers ? coverMark(all) : ""}`, "text", undefined, said);
+    return true;
+  };
+
+  /**
+   * A cell's words, a link among them marked as in a sentence; undefined when it holds anything
+   * else. A numbered cell (a header that sorts the table) is marked as a link is.
+   */
+  const cellPieces = (n: RawNode, inNumbered = false): Piece[] | undefined => {
+    const emsn = usable(n.emsn);
+    if (emsn && !isCell(n)) return inNumbered ? undefined : inlinePieces(n);
+    if (isControl(n) || marked(n) || n.disabled || n.modal || n.unread || unseenText(n) || actingMarks(n).length) return undefined;
+    if (n.label !== undefined && String(n.label).trim() && !isCell(n)) return undefined;
+    const pieces = piecesOf(shownRuns(n.text_runs));
+    for (const p of pieces) p.box ??= effectiveBoxOf(n, boxCache);
+    for (const c of childrenOf(n)) {
+      if (silent(c)) continue;
+      const more = cellPieces(c, inNumbered || !!emsn);
+      if (!more) return undefined;
+      pieces.push(...more);
+    }
+    if (emsn && numbers && pieces.length) {
+      const sorted = readingOrder(pieces, boxArray);
+      sorted[0].text = `${LINK_START}${sorted[0].text}`;
+      sorted[sorted.length - 1].text += `${LINK_OPEN}${emsn}${LINK_CLOSE}`;
+      return sorted;
+    }
+    return pieces;
   };
 
   /** After the children, so a closed DETAILS reads its SUMMARY first. */
   const walkUnseen = (node: RawNode, depth: number): void => {
     const hidden = unseenText(node);
-    if (hidden) lines.push(`${indent(depth)}${numbers ? `· "${hidden}" collapsed` : hidden}`);
+    if (hidden) emit(depth, numbers ? `· "${escapeHeld(hidden)}" collapsed` : hidden, "text", undefined, hidden);
   };
 
   /** A node that is only text (no number, children, label or state): a word in a span. */
   const barePiece = (n: RawNode): Piece | undefined => {
     if (!n || typeof n !== "object" || n.node_name === undefined || usable(n.emsn)) return undefined;
-    if (childrenOf(n).length > 0 || isControl(n) || n.disabled || (links && hrefOf(n))) return undefined;
+    if (childrenOf(n).length > 0 || isControl(n) || marked(n) || n.disabled || (links && hrefOf(n))) return undefined;
     if (n.label !== undefined && String(n.label).trim()) return undefined;
     if (unseenText(n) || actingMarks(n).length) return undefined;
-    const pieces = piecesOf(shownRuns(n.text_runs));
+    const pieces = piecesOf(shownRuns(n.text_runs), inDocOrder.has(n));
     const text = joinPieces(pieces);
     if (!text) return undefined;
     const box = effectiveBoxOf(n, boxCache);
     const [first, last] = [pieces[0], pieces[pieces.length - 1]];
-    return { text, box, start: first.box, end: last.box, lead: first.lead, trail: last.trail };
+    return { text, box, start: first.box, end: last.box, lead: first.lead, trail: last.trail, covered: coveredOf(pieces) };
   };
 
   /** What a line of flowing text is made of: a node's own runs, or a node that may flow with them. */
@@ -1121,8 +1450,9 @@ export function renderWithLinks(
           : shown.some((v) => v === "no" || v === "partial")
             ? " partly offscreen"
             : "";
-      const joined = joinPieces(group.flatMap((g) => g.pieces));
-      lines.push(`${indent(depth)}${numbers ? "· " : ""}"${joined}"${mark}`);
+      const all = group.flatMap((g) => g.pieces);
+      const said = joinPieces(all);
+      emit(depth, `${numbers ? "· " : ""}"${escapeHeld(said)}"${mark}${numbers ? coverMark(all) : ""}`, "text", undefined, said);
       for (const g of group) if (g.entry.node) folded.add(g.entry.node);
       i += group.length;
     }
@@ -1139,11 +1469,20 @@ export function renderWithLinks(
   }
 
   walk(parsed, 0, false);
-  // Every number shown, with its line: one at a line's start, and each link in a sentence. Only
-  // when numbering: a line read without numbers may start with the page's own digits.
-  const shown = new Map<string, string>();
-  const done = lines.map((line) => {
+  // An open picker is not in the page's tree: its items follow the page, a Tab in under a line saying
+  // what opened it, which stays when none could be read. Only when acting: a page read opens none.
+  const picker = (parsed as RawRoot).picker;
+  if (numbers && picker && typeof picker === "object" && !Array.isArray(picker)) {
+    const opener = usable(picker.opener_emsn);
+    emit(0, opener ? `picker opened by ${opener}:` : "picker:", "named");
+    walk(picker, 1, false);
+  }
+  // Every number shown: one at a line's start, and each link in a sentence. Only when
+  // numbering: a line read without numbers may start with the page's own digits.
+  const shown = new Set<string>();
+  const done = lines.map((line, i) => {
     const out = line
+      .replaceAll(LINK_START, "[")
       .replace(LINK, (_, e: string) => `](#${e})`)
       .replace(NOTE, (_, h: string) => {
         if (!footnote.has(h)) footnote.set(h, addresses.push(h));
@@ -1152,9 +1491,10 @@ export function renderWithLinks(
     const bare = out.replace(/^\t+/, "");
     const lead = numbers ? /^(\d+) /.exec(bare)?.[1] : undefined;
     for (const e of [...(lead ? [lead] : []), ...[...line.matchAll(LINK)].map((m) => m[1])]) {
-      if (!shown.has(e)) shown.set(e, bare);
+      shown.add(e);
     }
+    info[i].line = bare;
     return out;
   });
-  return { text: done.join("\n"), links: addresses, numbers: shown };
+  return { text: done.join("\n"), links: addresses, numbers: shown, lines: info };
 }

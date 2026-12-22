@@ -5,9 +5,9 @@
 // 1195 real snapshots. Losing text is silent: what the model cannot see it treats as absent from
 // the page, with no error anywhere. So this has to run against real corpus.
 //
-// The corpus directory is **run/corpus**, kept apart from the runtime's output directory
+// The corpus directory is **run/corpus**, kept apart from the snapshot output directory
 // (run/browser_data), and that separation was learned the hard way: one pass of the action tests
-// throws dozens of synthetic snapshots into the runtime directory, and mixing them in dilutes
+// throws dozens of synthetic snapshots into the output directory, and mixing them in dilutes
 // both the count and the conclusions here — that directory once held 3941 files of which 3594
 // were exactly this kind of residue. The corpus holds only snapshots of real pages.
 //
@@ -161,7 +161,7 @@ describe("the annotatedContent renderer, against real snapshot corpus", () => {
         );
       }
       // The gate lets through exactly what the text shows.
-      const gate = [...collectEmsn(tree)].sort();
+      const gate = [...collectEmsn(tree)!].sort();
       if (gate.join() !== [...got].sort().join()) bad.push(`${path.basename(f)}: the gate's numbers differ from the text's`);
     }
     assert.deepEqual(

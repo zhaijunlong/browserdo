@@ -1,11 +1,15 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
-import { CdpClient } from "../cdp-client.js";
+import { callBegan, CdpClient } from "../cdp-client.js";
+import { browserProfile } from "../config.js";
 import { appendDebugLog } from "../logger.js";
 import type { ActionResult } from "../browser-actions.js";
 import {
   browserAddNewTab,
   browserClick,
+  browserChooseFiles,
   browserClosePopupBubble,
   browserCloseTab,
   browserCloseWindow,
@@ -14,6 +18,8 @@ import {
   browserGoBack,
   browserGoForward,
   browserInputText,
+  browserListDownloads,
+  browserListFiles,
   browserMinimize,
   browserMove,
   browserNavigate,
@@ -32,29 +38,22 @@ import {
   describePageType,
   snapshotRetryIsPointless,
   takeSnapshots,
+  pageAlertsLine,
 } from "../browser-actions.js";
 import type { SnapshotBatchResult } from "../browser-actions.js";
-import { footnoteList, footnotesIn, renderAnnotatedContent, renderWithLinks } from "../annotated_content.js";
-import { MAX_SNAPSHOT_TABS } from "../runtime_types.js";
-import type { TabSnapshot, WindowInfo } from "../runtime_types.js";
+import { footnoteList, footnotesIn, pageHeights, renderAnnotatedContent, renderWithLinks } from "../annotated_content.js";
+import { blocksTab, MAX_SNAPSHOT_TABS } from "../browser_types.js";
+import type { DownloadStarted, PopupInfo, TabSnapshot, WindowInfo } from "../browser_types.js";
 import { strictArgs } from "../strict_args.js";
-import { changedLines, findElement, onScreen, pageHasText } from "../batch_conditions.js";
+import { unknownValue } from "../unknown_values.js";
+import { changedLines, findElement, onScreen, pageHasText, shownLines } from "../batch_conditions.js";
 
 /**
- * The thin tool layer: one MCP tool per browser action, so the host agent runs the loop
- * itself.
+ * The tool layer: one MCP tool per browser action, so the host agent runs the loop itself with
+ * its own model. Nothing here calls a model, so BrowserDo needs no API key.
  *
- * Why this exists alongside browser_run_task:
- * - **It installs and works with no configuration.** Nothing here calls a model, so no API
- *   key is needed. BrowserDo's job is to be found and installed from a tool registry; a tool
- *   that does nothing until you supply a key gets uninstalled instead.
- * - **It skips a second inference pass.** The host already has a loop. Opening one page and
- *   reading a line off it does not need an agent of its own.
- *
- * The cost is real and cannot be engineered away: every observation lands in the host's
- * context, so a task that takes dozens of rounds will not fit. Long tasks still belong in
- * browser_run_task, where the observations stay inside this process. Both layers drive the
- * same browser through the same browser-actions module.
+ * Every observation lands in the host's context. browser_read_pages and the conditions of browser_batch and browser_wait keep what
+ * they read on our side and hand back only the result.
  *
  * This layer is not a bare pass-through. The emsn batch check (see checkEmsnShown) stays on
  * our side, because a host can only be *persuaded* by a tool description, whereas this is a
@@ -65,16 +64,30 @@ import { changedLines, findElement, onScreen, pageHasText } from "../batch_condi
  * is lost in translation.
  */
 
+/** The result, saying first what happened before it (a tab opened for it). */
+function withNote(note: string | undefined, result: ActionResult): ActionResult {
+  return note ? { ...result, text: `${note}\n${result.text}` } : result;
+}
+
 /** Turn an ActionResult into an MCP tool result. */
 function reply(result: ActionResult) {
   return {
     isError: !result.ok,
-    content: [{ type: "text" as const, text: result.text }],
+    content: [{ type: "text" as const, text: plainErrors(result.text) }],
   };
 }
 
+/** The connection's own words in terms an agent has: it calls tools, not the browser's commands. */
+function plainErrors(text: string): string {
+  return text
+    .replace(/CDP command timeout: Embiody\.\w+/g, "the browser did not answer in time")
+    .replace(/CDP command timeout(: [\w.]+)?/g, "the browser did not answer in time")
+    .replace(/CDP not connected/g, "not connected to the browser")
+    .replace(/\b(?:Embiody\.)?browser([A-Z][A-Za-z]+)\b/g, (_, n: string) => `browser${n.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)}`);
+}
+
 function errorReply(text: string) {
-  return { isError: true, content: [{ type: "text" as const, text }] };
+  return { isError: true, content: [{ type: "text" as const, text: plainErrors(text) }] };
 }
 
 /**
@@ -89,6 +102,8 @@ function errorReply(text: string) {
  * replaced: going back restores a cached page with its numbers and its old ids.
  */
 const shownByTab = new Map<string, Map<string, Set<number>>>();
+/** Each tab's latest snapshotId: a step that names no element (a key press) acts on the page as it is. */
+const latestByTab = new Map<string, string>();
 /** Pages remembered per tab, oldest dropped first; well past what the back cache holds. */
 const PAGES_PER_TAB = 20;
 
@@ -100,21 +115,24 @@ function pageOf(snapshotId: string): string {
 function recordSnapshot(
   tabId: string,
   snapshotId: string,
-  emsnLines: ReadonlyMap<string, string> | undefined,
+  shown: ReadonlySet<string> | undefined,
 ): void {
+  latestByTab.set(tabId, snapshotId);
+  // Content that would not parse reached the model as raw JSON: no record, so the kernel judges.
+  if (!shown) return;
   const page = pageOf(snapshotId);
   const pages = shownByTab.get(tabId) ?? new Map<string, Set<number>>();
   const emsns = pages.get(page) ?? new Set<number>();
-  for (const key of emsnLines?.keys() ?? []) {
-    const n = Number(key);
-    if (Number.isFinite(n)) emsns.add(n);
-  }
+  for (const key of shown) emsns.add(Number(key));
   // Re-inserted so the most recently seen page is the last to go.
   pages.delete(page);
   pages.set(page, emsns);
   if (pages.size > PAGES_PER_TAB) pages.delete(pages.keys().next().value!);
   shownByTab.set(tabId, pages);
 }
+
+/** The emsn of a blank part of the screen, in the latest snapshot. */
+const BLANK = -1;
 
 /**
  * Refuse a number we never showed, before any input reaches the browser.
@@ -127,7 +145,8 @@ function checkEmsnShown(
   snapshotId: string,
   emsn: number | undefined,
 ): string | null {
-  if (emsn === undefined) return null;
+  // The blank area: the browser refuses it itself when the latest snapshot found none.
+  if (emsn === undefined || emsn === BLANK) return null;
   const emsns = shownByTab.get(tabId)?.get(pageOf(snapshotId));
   if (!emsns || emsns.has(emsn)) return null;
   return (
@@ -153,8 +172,15 @@ function rememberRendered(shot: TabSnapshot, long: boolean): void {
 }
 
 /**
+ * Downloads that snapshots for our own rules saw start, by tab: the browser tells each only once,
+ * so the next snapshot the host reads says them, or the agent clicks the link again.
+ */
+const downloadsUnsaid = new Map<string, DownloadStarted[]>();
+
+/**
  * A snapshot for our own rules (a wait, a find): around the screen too, as what is waited for or
- * aimed at may be below it; no picture. A failure is its reason.
+ * aimed at may be below it; no picture. Not kept for "changes": the host never read it, and fifty
+ * of a long wait would push out the ones it did. A failure is its reason.
  */
 async function lookAt(
   cdp: CdpClient,
@@ -165,7 +191,7 @@ async function lookAt(
     const batch = await takeSnapshots(cdp, { targets: [{ ...target, image: false, long: true }], timeoutMs });
     const shot = batch.snapshots[0];
     if (!shot) return batch.failures[0]?.reason ?? "no snapshot came back";
-    rememberRendered(shot, true);
+    if (shot.downloads?.length) downloadsUnsaid.set(shot.tabId, [...(downloadsUnsaid.get(shot.tabId) ?? []), ...shot.downloads]);
     return shot;
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
@@ -175,24 +201,40 @@ async function lookAt(
 const WAIT_TEXT_DEFAULT_MS = 5000;
 const WAIT_TEXT_MAX_MS = 30_000;
 const WAIT_TEXT_EVERY_MS = 500;
+/**
+ * How long one look may wait for the page to settle. The browser holds a snapshot until the
+ * screen is quiet or this runs out: given the whole wait, a page that keeps changing (a ticker,
+ * an animation) answered only at the end of it.
+ */
+const LOOK_SETTLE_MS = 2000;
 
-/** Snapshot every half second until text is on the tab (or, gone, off it), or the time is up. */
+/** Snapshot every half second until text is on the tab (or, gone, off it), or the time is up or the call is cancelled. */
 async function waitForText(
   cdp: CdpClient,
   target: { windowId: string; tabId: string },
   text: string,
   gone: boolean,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<ActionResult> {
   const limit = Math.min(Math.max(timeoutMs ?? WAIT_TEXT_DEFAULT_MS, 100), WAIT_TEXT_MAX_MS);
   const started = Date.now();
   let failure = "";
+  let seen = false;
   for (;;) {
-    const shot = await lookAt(cdp, target, Math.max(limit - (Date.now() - started), 100));
+    const shot = await lookAt(cdp, target, Math.min(LOOK_SETTLE_MS, Math.max(limit - (Date.now() - started), 100)));
     failure = typeof shot === "string" ? shot : "";
-    if (typeof shot !== "string" && pageHasText(shot.annotatedContent, text) !== gone) {
-      return { ok: true, text: `"${text}" ${gone ? "is gone" : "is on the page"} after ${Date.now() - started}ms` };
+    // The browser was closed: waiting longer cannot find anything.
+    if (failure.includes("closed during this call")) return { ok: false, text: `Stopped waiting after ${Date.now() - started}ms: ${failure}` };
+    if (typeof shot !== "string") {
+      const has = pageHasText(shot.annotatedContent, text);
+      if (has !== gone) {
+        const what = !gone ? "is on the page" : seen ? "is gone" : "is not on the page (nor was it when the wait began)";
+        return { ok: true, text: `"${text}" ${what} after ${Date.now() - started}ms` };
+      }
+      seen ||= has;
     }
+    if (signal?.aborted) return { ok: false, text: `Cancelled after ${Date.now() - started}ms.` };
     const left = limit - (Date.now() - started);
     if (left <= 0) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(WAIT_TEXT_EVERY_MS, left)));
@@ -203,53 +245,77 @@ async function waitForText(
   };
 }
 
+/** Browsers that said they have no profile by the entry's name: the person deleted it. */
+const profileGone = new WeakSet<CdpClient>();
+
+/** The profile the agent works in: the entry's, or Default once the browser said it has no such profile. */
+function agentProfile(cdp: CdpClient): string {
+  return profileGone.has(cdp) ? "Default" : browserProfile();
+}
+
 /**
- * Fill in windowId / tabId when the caller left them out.
- *
- * The kernel requires both. Making the host look the layout up before every action costs a
- * round trip per task, so default to the foreground tab of the frontmost window, and open a
- * window if there is none. When both are supplied, use them as given rather than guessing.
+ * Opens a window in the agent's profile. A profile the browser does not have falls back to Default from
+ * then on, as an exe that is gone falls back to the installed browser, taking a Default window of
+ * `windows` if there is one. Any other failure is tried once more without a profile, which is what a
+ * browser too old for profiles needs; that second answer is the one given.
  */
-async function resolveTarget(
+async function newWindowInProfile(
+  cdp: CdpClient,
+  params: { url?: string; hideWindow?: boolean; incognito?: boolean } = {},
+  windows: WindowInfo[] = [],
+): Promise<ActionResult> {
+  const open = (profile?: string) =>
+    browserNewWindow(cdp, { ...params, profile }).catch(
+      (e): ActionResult => ({ ok: false, text: e instanceof Error ? e.message : String(e) }),
+    );
+  const profile = agentProfile(cdp);
+  let opened = await open(profile);
+  // The browser's words for a profile it does not have; one too old for profiles refuses the parameter.
+  if (!opened.ok && profile !== "Default" && /No profile/.test(opened.text)) {
+    profileGone.add(cdp);
+    const defaults = windows.filter((w) => w.profile === "Default" && !w.incognito);
+    const taken = defaults.find((w) => !w.isHidden) ?? defaults[0];
+    if (taken) return { ok: true, text: "", data: { windowId: taken.windowId } };
+    opened = await open("Default");
+  }
+  return opened.ok ? opened : open();
+}
+
+/**
+ * The window a new tab goes in: windowId, else the frontmost window of the agent's profile
+ * (browserProfile: the one the person clicked Connect in), not incognito, opening one there if it
+ * has none. `newTabId` is the tab a window opened here came with, to be used rather than add another.
+ */
+async function resolveWindow(
   cdp: CdpClient,
   windowId?: string,
-  tabId?: string,
-): Promise<{ windowId: string; tabId: string; title?: string } | { error: string }> {
-  if (windowId && tabId) return { windowId, tabId };
-
-  let layout = await browserGetWindowInfo(cdp);
-  if (layout.length === 0) {
-    const created = await browserNewWindow(cdp, {});
-    if (!created.ok) return { error: created.text };
-    layout = await browserGetWindowInfo(cdp);
-    if (layout.length === 0) {
-      return { error: "No browser window is open and one could not be created." };
-    }
+  layout?: WindowInfo[],
+): Promise<{ windowId: string; newTabId?: string } | { error: string }> {
+  layout ??= await browserGetWindowInfo(cdp);
+  if (windowId) {
+    return layout.some((w) => w.windowId === windowId) ? { windowId } : { error: `Window ${windowId} does not exist.` };
   }
+  // A browser that does not say whose windows are whose: any of them.
+  const says = layout.some((w) => w.profile !== undefined);
+  const mine = says ? layout.filter((w) => w.profile === agentProfile(cdp) && !w.incognito) : layout;
+  const win = mine.find((w) => !w.isHidden) ?? mine[0];
+  if (win) return { windowId: win.windowId };
+  const created = await newWindowInProfile(cdp, {}, layout);
+  if (!created.ok) return { error: created.text };
+  const id = created.data?.windowId as string | undefined;
+  if (!id) return { error: "No browser window is open and one could not be created." };
+  return { windowId: id, newTabId: created.data?.tabId as string | undefined };
+}
 
-  let win: WindowInfo | undefined;
-  // A tab named on its own belongs to whichever window holds it, not only the frontmost one.
-  if (!windowId && tabId) {
-    win = layout.find((w) => w.tabs.some((t) => t.tabId === tabId));
-    if (!win) return { error: `Tab ${tabId} does not exist.` };
-  } else if (windowId) {
-    win = layout.find((w) => w.windowId === windowId);
-    if (!win) return { error: `Window ${windowId} does not exist.` };
-  } else {
-    win = layout.find((w) => !w.isHidden) ?? layout[0];
-  }
+type Target = { windowId: string; tabId: string; title?: string; note?: string };
 
-  const tab = tabId
-    ? win.tabs.find((t) => t.tabId === tabId)
-    : (win.tabs.find((t) => t.isForeground) ?? win.tabs[0]);
-  if (!tab) {
-    return {
-      error: tabId
-        ? `Tab ${tabId} is not in window ${win.windowId}.`
-        : `Window ${win.windowId} has no tab to work with.`,
-    };
+/** A tab of the layout and its window. */
+function findTab(layout: WindowInfo[], tabId: string): { windowId: string; title: string; url: string } | undefined {
+  for (const w of layout) {
+    const t = w.tabs.find((t) => t.tabId === tabId);
+    if (t) return { windowId: w.windowId, title: t.title, url: t.url };
   }
-  return { windowId: win.windowId, tabId: tab.tabId, title: tab.title };
+  return undefined;
 }
 
 function isTargetError(v: unknown): v is { error: string } {
@@ -291,8 +357,70 @@ function pageTypeLine(pageType: string | undefined, browserNoteShown: boolean): 
   return [browserNoteShown ? `pageType: ${pageType}` : `pageType: ${pageType} — ${kind}`];
 }
 
+const CHOOSER_MODES: Record<string, string> = {
+  single: "one file",
+  multiple: "one or more files",
+  folder: "one folder, the page getting every file under it",
+};
+
+function fileChooserLine(p: PopupInfo): string {
+  const accept =
+    p.mode === "folder" ? "" : p.accept?.length ? `, types ${JSON.stringify(p.accept)}` : ", any type";
+  const cancel = ", or cancel with browser_close_popup_bubble";
+  const write = p.pageCanWrite
+    ? ". The page gets the file or folder itself, not a copy, and can change it without asking again"
+    : "";
+  if (p.mode === "save") {
+    const name = p.suggestedName ? ` "${p.suggestedName}"` : "";
+    return (
+      `file chooser open (mode save): the page asks where to save${name}${accept}${write}. ` +
+      "Answer with browser_choose_files giving one absolute path shorter than 248 characters (a missing folder is made, " +
+      `an existing file replaced)${cancel}`
+    );
+  }
+  if (p.mode !== "save" && !Object.hasOwn(CHOOSER_MODES, p.mode ?? "")) unknownValue("fileChooser mode", p.mode);
+  const what = p.mode === "folder" && p.pageCanWrite ? "one folder" : CHOOSER_MODES[p.mode ?? ""] ?? p.mode;
+  return (
+    `file chooser open (mode ${p.mode}): the page asks for ${what}${accept}${write}. ` +
+    `Answer with browser_choose_files (find the files with browser_list_files)${cancel}`
+  );
+}
+
+function pickerLine(p: PopupInfo, json: boolean): string {
+  const where = json ? "in annotatedContent's picker" : 'after the page under "picker opened by"';
+  return (
+    `picker open${p.control ? ` (${p.control})` : ""}: not on the screen; its items are listed ${where}. ` +
+    "Click one by number; a list shows only some items, browser_scroll with deltaY on it brings the rest. " +
+    `${pickerEscape(p.control)} browser_close_popup_bubble closes it, keeping the value it has now`
+  );
+}
+
+/** What Escape does, as the browser's own pickers do it (Windows, 2026-12-19): a list applies arrow keys at once. */
+function pickerEscape(control: string | undefined): string {
+  if (control === "select") return "Escape closes it; a choice made with arrow keys stays.";
+  if (control && ["date", "time", "datetime-local", "month", "week", "color"].includes(control)) {
+    return "Escape closes it; if the value changed while it was open, the first Escape puts it back and a second closes it.";
+  }
+  return "Escape closes it.";
+}
+
+function downloadsLine(downloads: DownloadStarted[] | undefined): string[] {
+  if (!downloads?.length) return [];
+  const list = downloads.map((d) => `"${d.fileName}" (id ${d.id})`).join(", ");
+  return [`downloads started since the last snapshot: ${list}; browser_list_downloads shows where each is saved and whether it finished`];
+}
+
 /** One snapshot as the host reads it. */
-function describeShot(shot: TabSnapshot, includeImage: boolean, format?: "text" | "json", links = false): string {
+/** Popups of the tab's window (a menu, the address bar's list, a bubble) and of the whole browser: they take the keys and clicks too. */
+function popupsAround(batch: { windowPopups: Map<string, PopupInfo[]>; browserPopups: PopupInfo[] }, windowId: string): string[] {
+  const own = batch.windowPopups.get(windowId) ?? [];
+  return [
+    ...(own.length ? [`popups on this window: ${JSON.stringify(own)}; browser_close_popup_bubble closes a bubble or menu`] : []),
+    ...(batch.browserPopups.length ? [`popups over the whole browser: ${JSON.stringify(batch.browserPopups)}`] : []),
+  ];
+}
+
+function describeShot(shot: TabSnapshot, includeImage: boolean, format?: "text" | "json", links = false, around: string[] = []): string {
   const parts = [
     `windowId: ${shot.windowId}`,
     `tabId: ${shot.tabId}`,
@@ -304,13 +432,23 @@ function describeShot(shot: TabSnapshot, includeImage: boolean, format?: "text" 
   parts.push(...pageTypeLine(shot.pageType, !!browserNote));
   if (shot.loadingMessage) parts.push(`note: ${shot.loadingMessage}`);
   if (includeImage && shot.noImageReason) parts.push(`no image: ${shot.noImageReason}`);
-  if (shot.popups.length > 0) {
-    parts.push(`popups blocking this tab: ${JSON.stringify(shot.popups)}`);
+  const blocking = shot.popups.filter(blocksTab);
+  if (blocking.length > 0) {
+    parts.push(`popups blocking this tab: ${JSON.stringify(blocking)}`);
   }
+  for (const chooser of shot.popups.filter((p) => p.type === "fileChooser")) {
+    parts.push(fileChooserLine(chooser));
+  }
+  for (const picker of shot.popups.filter((p) => p.type === "picker")) parts.push(pickerLine(picker, format === "json"));
+  parts.push(...around);
+  parts.push(...downloadsLine([...(downloadsUnsaid.get(shot.tabId) ?? []), ...(shot.downloads ?? [])]));
+  parts.push(...pageAlertsLine(shot.tabId));
+  downloadsUnsaid.delete(shot.tabId);
   if (format === "json") {
     parts.push("", shot.annotatedContent);
   } else {
     if (shot.position) parts.push(`page position: ${shot.position}`);
+    if (shot.focus) parts.push(`keyboard focus: ${shot.focus}`);
     parts.push("", links ? renderAnnotatedContent(shot.annotatedContent, { links: true }) : shot.rendered);
   }
   return parts.join("\n");
@@ -321,21 +459,60 @@ const READ_PAGES_MAX = 10;
 const READ_PAGE_TIMEOUT_MS = 15_000;
 /** Characters of each page per call; a long page runs to 150K, and the rest is a call away. */
 const READ_PAGE_MAX_CHARS = 15_000;
+/** Characters of all the pages of a call by default: several pages share it, down to READ_PAGE_MIN_SHARE each. */
+const READ_PAGES_TOTAL_CHARS = 45_000;
+const READ_PAGE_MIN_SHARE = 4_500;
+
+/** Each page's default share: 15000 for up to three pages, 4500 each for ten. */
+export function readPageShare(pages: number): number {
+  return Math.min(READ_PAGE_MAX_CHARS, Math.max(READ_PAGE_MIN_SHARE, Math.floor(READ_PAGES_TOTAL_CHARS / Math.max(1, pages))));
+}
 /** The kernel's deadline for reading a whole page (87000px took 1.7-3.7s). */
 const READ_PAGE_SNAPSHOT_MS = 20_000;
+const READ_PAGE_SNAPSHOT_MIN_MS = 5_000;
+/** After a read, the page is scrolled to its end and looked at again this much later, to see whether it loads more. */
+const READ_PAGE_GROW_WAIT_MS = 1_000;
+const READ_PAGE_GROW_SCROLL_MS = 3_000;
+
+/**
+ * The tabs whose page grew when scrolled to its end, by more than half a screen: a list that
+ * loads as it is scrolled, so the read has only its start. Each with the heights before and after.
+ */
+async function grownWhenScrolled(
+  cdp: CdpClient,
+  shots: readonly TabSnapshot[],
+): Promise<Map<string, [number, number]>> {
+  const grown = new Map<string, [number, number]>();
+  await Promise.all(
+    shots.map(async (shot) => {
+      const before = pageHeights(shot.annotatedContent);
+      if (!before || before.page <= before.screen + 1) return;
+      // Fast: nobody watches a tab being read. Stopping short is fine: what matters is whether more came.
+      await browserScroll(cdp, { windowId: shot.windowId, tabId: shot.tabId, toY: 999_999, speed: 300, timeoutMs: READ_PAGE_GROW_SCROLL_MS });
+      await new Promise((r) => setTimeout(r, READ_PAGE_GROW_WAIT_MS));
+      const again = await takeSnapshots(cdp, { targets: [{ windowId: shot.windowId, tabId: shot.tabId, image: false }] }).catch(() => undefined);
+      const after = again?.snapshots[0] ? pageHeights(again.snapshots[0].annotatedContent) : undefined;
+      if (after && after.page - before.page > before.screen / 2) grown.set(shot.tabId, [before.page, after.page]);
+    }),
+  );
+  return grown;
+}
+
 /** How often a page that loaded but drew nothing is looked at again. */
 const READ_PAGE_EMPTY_RETRY_MS = 500;
 
 /**
  * Snapshot, then snapshot the empty tabs again until they draw or `until` passes: the snapshot
- * waits only for the load, and pages built by scripts draw after it. about:blank is not retried.
+ * waits only for the first paint, and pages built by scripts may draw nothing until later. about:blank is not retried.
  */
 async function snapshotUntilDrawn(
   cdp: CdpClient,
   targets: Parameters<typeof takeSnapshots>[1]["targets"],
   until: number,
 ): Promise<SnapshotBatchResult> {
-  const batch = await takeSnapshots(cdp, { targets, timeoutMs: READ_PAGE_SNAPSHOT_MS });
+  // What the load left of the caller's time, but enough to read a long page.
+  const left = () => Math.min(READ_PAGE_SNAPSHOT_MS, Math.max(until - Date.now(), READ_PAGE_SNAPSHOT_MIN_MS));
+  const batch = await takeSnapshots(cdp, { targets, timeoutMs: left() });
   for (;;) {
     const empty = new Set(
       batch.failures.filter((f) => f.empty && !snapshotRetryIsPointless(f)).map((f) => f.tabId),
@@ -345,7 +522,7 @@ async function snapshotUntilDrawn(
     // A failed retry keeps the pages already read.
     const again = await takeSnapshots(cdp, {
       targets: targets.filter((t) => empty.has(t.tabId)),
-      timeoutMs: READ_PAGE_SNAPSHOT_MS,
+      timeoutMs: left(),
     }).catch(() => undefined);
     if (!again) return batch;
     batch.failures = batch.failures.filter((f) => !empty.has(f.tabId)).concat(again.failures);
@@ -380,14 +557,22 @@ function describeReadPage(p: {
   deadline: number;
   from: number;
   maxChars: number;
+  links: boolean;
+  /** A tab that was open already, and stays. */
+  kept?: boolean;
+  /** Its height before and after it was scrolled to the end, when that made it grow. */
+  grew?: [number, number];
 }): string {
   const { shot, opened, deadline } = p;
   const lines = [p.head];
   if (shot.url && shot.url !== p.url) lines.push(`landed at: ${shot.url}`);
   if (p.title) lines.push(`title: ${p.title}`);
+  lines.push(...pageAlertsLine(shot.tabId));
   const loadStatus = String(opened.data?.loadStatus ?? "");
-  lines.push(...pageTypeLine(shot.pageType, loadStatus === "loaded" && !!shot.loadingMessage));
-  if (loadStatus !== "loaded") {
+  // firstPaint is as far as the tab was asked to get; the snapshot waited for the rest to draw.
+  const drawn = loadStatus === "loaded" || loadStatus === "firstPaint";
+  lines.push(...pageTypeLine(shot.pageType, drawn && !!shot.loadingMessage));
+  if (!drawn) {
     lines.push(
       loadStatus === "failed"
         ? "note: the page did not load: a network error, or not a page at all (a download, a 204). What is read below is what the tab showed instead."
@@ -397,9 +582,9 @@ function describeReadPage(p: {
     );
   } else if (shot.loadingMessage) {
     // The browser's own note (frames still loading, a PDF...). It speaks of snapshots; this tab is closed.
-    lines.push(`note: ${shot.loadingMessage} (The tab is closed now: where this says to snapshot again, read the page again.)`);
+    lines.push(p.kept ? `note: ${shot.loadingMessage}` : `note: ${shot.loadingMessage} (The tab is closed now: where this says to snapshot again, read the page again; to do anything else it says in the tab, such as handing it to a person, open the address with browser_new_tab first.)`);
   }
-  const { text, links } = renderWithLinks(shot.annotatedContent, { numbers: false, links: true });
+  const { text, links } = renderWithLinks(shot.annotatedContent, { numbers: false, links: p.links });
   if (p.from >= text.length && p.from > 0) {
     lines.push(`from=${p.from} is past the end: the page has ${text.length} characters.`);
     return lines.join("\n");
@@ -413,6 +598,15 @@ function describeReadPage(p: {
   if (next !== undefined) {
     lines.push("", `[${text.length - next} more characters: call again with from=${next} to read on]`);
   }
+  if (p.grew) {
+    lines.push(
+      "",
+      `[The page grew from ${Math.round(p.grew[0])}px to ${Math.round(p.grew[1])}px when scrolled to its end: a list that ` +
+        "loads more as it is scrolled, of which this is the start. For more, open it with browser_new_tab, then " +
+        "browser_batch browser_scroll toY 999999 and browser_wait durationMs 1000: its snapshot's page position gives the " +
+        "page's height. Repeat until that stops growing, then read the tab with tabIds.]",
+    );
+  }
   return lines.join("\n");
 }
 
@@ -421,25 +615,23 @@ const TARGET = {
   windowId: z
     .string()
     .optional()
-    .describe("Window to act on. Defaults to the frontmost window."),
+    .describe("The tab's window; not needed with tabId."),
   tabId: z
     .string()
     .optional()
-    .describe("Tab to act on. Defaults to the foreground tab of that window."),
+    .describe("Tab to act on; defaults to the tab you last opened or named."),
 };
 
 /** The id of the snapshot the numbers or coordinates were read from. */
 const SNAPSHOT_ID = z
   .string()
   .describe(
-    "The snapshotId from the browser_take_snapshot you picked the emsn out of. An element " +
-      "keeps its emsn while the page stays (no navigation or reload), so with an emsn any " +
-      "snapshot of the current page is accepted; with x,y only the latest one is. A number " +
-      "whose element has gone is refused rather than clicked.",
+    "The snapshotId the emsn or x,y came from. An emsn holds while the page stays (no " +
+      "navigation or reload), so any snapshot of it will do; x,y need the latest.",
   );
 
 /** A tool's handler, kept so browser_batch can run the same code a single call runs. */
-type Handler = (args: any) => Promise<{ isError?: boolean; content: Array<{ type: string; text?: string }> }>;
+type Handler = (args: any) => Promise<{ isError?: boolean; content: Array<{ type: string; text?: string; data?: string; mimeType?: string }> }>;
 
 /**
  * What browser_batch may chain: every tool that acts on the batch's one tab or its window.
@@ -458,6 +650,7 @@ export const BATCHABLE = [
   "browser_drag",
   "browser_wait",
   "browser_close_popup_bubble",
+  "browser_choose_files",
   "browser_navigate",
   "browser_go_back",
   "browser_go_forward",
@@ -467,6 +660,16 @@ export const BATCHABLE = [
   "browser_show",
   "browser_minimize",
 ] as const;
+
+const WAIT_UNTIL = z
+  .enum(["commit", "title", "firstPaint", "load"])
+  .optional()
+  .describe("How far to wait for loading: commit, title (default), firstPaint or load.");
+
+/** For the tools whose kernel command takes a snapshotId with or without an emsn. */
+const SNAPSHOT_ID_ALWAYS = SNAPSHOT_ID.describe(
+  `${SNAPSHOT_ID.description} Needed without an emsn too: give the latest snapshot's.`,
+);
 
 /** A batch step's find: the element showing a text, in place of its emsn. */
 const FIND = strictArgs("find", {
@@ -527,6 +730,8 @@ export const NOT_BATCHABLE: Readonly<Record<string, string>> = {
   browser_stop_human_control: "pairs with start, which cannot be in a batch",
   browser_take_snapshot: "the batch takes one at the end anyway",
   browser_get_window_info: "changes nothing",
+  browser_list_files: "takes no tab, and its list is what the call is for",
+  browser_list_downloads: "takes no tab, and its list is what the call is for",
   browser_read_pages: "opens and closes tabs of its own",
   browser_batch: "no nesting",
 };
@@ -540,10 +745,18 @@ export function registerThinBrowserTools(
   const handlers = new Map<string, Handler>();
   const shapes = new Map<string, z.ZodRawShape>();
   const register = server.tool.bind(server) as (...a: unknown[]) => unknown;
+  // Over SSE one server serves several agents; each call runs knowing whose it is.
+  const session = new AsyncLocalStorage<string>();
+  // The call's cancel signal: set when the person stops it or the client gives up waiting.
+  const call = new AsyncLocalStorage<AbortSignal | undefined>();
+  const cancelled = (): AbortSignal | undefined => call.getStore();
   server = Object.create(server, {
     tool: {
       value: (...a: unknown[]) => {
-        handlers.set(a[0] as string, a[a.length - 1] as Handler);
+        const handler = a[a.length - 1] as Handler;
+        handlers.set(a[0] as string, handler);
+        a[a.length - 1] = (args: unknown, extra?: { sessionId?: string; signal?: AbortSignal }) =>
+          session.run(extra?.sessionId ?? "", () => call.run(extra?.signal, () => callBegan.run(Date.now(), () => handler(args))));
         const tool = register(...a) as RegisteredTool;
         const shape = (tool.inputSchema as { shape?: z.ZodRawShape } | undefined)?.shape;
         if (shape) shapes.set(a[0] as string, shape);
@@ -553,6 +766,86 @@ export function registerThinBrowserTools(
   }) as McpServer;
   void appendDebugLog("thin_tools", "registerTools", {});
 
+  /**
+   * The tabs each session opened or named, most recent last. A call naming no tab works in the
+   * most recent one, never in a tab the session did not use: the person's, or another agent's,
+   * which the browser marks alike. Not in an older one either when it is closed: the agent may be
+   * keeping that page.
+   */
+  const tabsUsed = new Map<string, string[]>();
+  const used = (): string[] => {
+    const key = session.getStore() ?? "";
+    let list = tabsUsed.get(key);
+    if (!list) tabsUsed.set(key, (list = []));
+    return list;
+  };
+  const touch = (tabId: unknown): void => {
+    if (typeof tabId !== "string" || !tabId) return;
+    const list = used();
+    const at = list.indexOf(tabId);
+    if (at >= 0) list.splice(at, 1);
+    list.push(tabId);
+    if (list.length > 100) list.shift();
+  };
+  /** Why there is no tab to work in, and the session's tabs still open. */
+  const noTab = (layout: WindowInfo[], last: string | undefined): string => {
+    const open = used()
+      .filter((id) => id !== last)
+      .map((id) => [id, findTab(layout, id)] as const)
+      .filter(([, t]) => t)
+      .reverse()
+      .map(([id, t]) => `${id} "${t!.title}" ${t!.url}`);
+    const why = !last
+      ? "No tab is yours to work in yet."
+      : `Tab ${last}, the one you last worked in, is closed.`;
+    return `${why}${open.length ? ` Your tabs still open: ${open.join("; ")}.` : ""}`;
+  };
+
+  /**
+   * Fill in windowId / tabId when the caller left them out: the tab this session last opened or
+   * named (in windowId, when given). With none, `open` (a navigation) opens a tab rather than take
+   * someone's; anything else is refused, saying which tabs are the session's.
+   */
+  async function resolveTarget(
+    windowId?: string,
+    tabId?: string,
+    open = false,
+  ): Promise<Target | { error: string }> {
+    const layout = await browserGetWindowInfo(cdp);
+    if (tabId) {
+      const t = findTab(layout, tabId);
+      if (!t) return { error: `Tab ${tabId} does not exist.` };
+      touch(tabId);
+      // The person may have dragged the tab into another window: the tab is what was meant.
+      const moved = windowId && t.windowId !== windowId ? `Tab ${tabId} is in window ${t.windowId} now, not ${windowId}.` : undefined;
+      return { windowId: t.windowId, tabId, title: t.title, ...(moved ? { note: moved } : {}) };
+    }
+    const last = used().at(-1);
+    const t = last ? findTab(layout, last) : undefined;
+    if (t && (!windowId || t.windowId === windowId)) return { windowId: t.windowId, tabId: last!, title: t.title };
+    const why = t
+      ? `Tab ${last}, the one you last worked in, is in window ${t.windowId}, not ${windowId}.`
+      : noTab(layout, last);
+    if (!open) {
+      return {
+        error:
+          `${why} Pass the tabId of the tab to work in (browser_get_window_info lists them, the person's ` +
+          "too), or open a page with browser_navigate, which opens a tab.",
+      };
+    }
+    const win = await resolveWindow(cdp, windowId, layout);
+    if (isTargetError(win)) return win;
+    let newTabId = win.newTabId;
+    if (!newTabId) {
+      const opened = await browserAddNewTab(cdp, { windowId: win.windowId });
+      if (!opened.ok) return { error: opened.text };
+      newTabId = opened.data?.tabId as string | undefined;
+      if (!newTabId) return { error: "Opening a tab gave no tabId." };
+    }
+    touch(newTabId);
+    return { windowId: win.windowId, tabId: newTabId, note: `${why} Opened tab ${newTabId} for it.` };
+  }
+
   // ------------------------------------------------------------- Observing
 
   server.tool(
@@ -561,16 +854,24 @@ export function registerThinBrowserTools(
       "title, any popups blocking it, and a snapshotId. Every actionable element carries a " +
       "number (emsn) at the start of its line; a link inside a sentence stays in it as " +
       "[words](#12), number 12 — act on the number, never on pixel " +
-      "coordinates. Take a fresh snapshot after anything that changes the page, to see what it " +
-      "became: elements that appear have no number until then. Says so when the page is a PDF, " +
-      "a browser error page or a crashed tab, each of which makes the obvious next move " +
-      "useless. Give tabIds to look at several tabs in one call; each comes back with its own " +
+      "coordinates. A table row is one line, its cells split by | and an empty cell left as a gap. Take a fresh snapshot after anything that changes the page, to see what it " +
+      "became: elements that appear have no number until then. Says so when the page is a PDF " +
+      "(its pages, links and form fields have lines of their own), a browser error page or a " +
+      "crashed tab. Give tabIds to look at several tabs in one call; each comes back with its own " +
       "snapshotId. Marks on a line: collapsed (in a closed section: open it first), modal (the " +
       "page outside it takes no clicks), hover-only (may do nothing on a click), also dblclick / " +
       "drag / ... (other listeners, perhaps only tracking; the list misses some: a list item " +
       "without drag may still drag, a spreadsheet cell without right_click may still take one: " +
-      "try it and snapshot), options (a dropdown's choices), readonly (takes no typing; clicking it " +
-      "often opens the page's picker), aria-readonly (the page says not to type, typing still goes in).",
+      "try it and snapshot), also key (a click will not do: use browser_press_key with this emsn; " +
+      "a slider is focused, not clicked, so its value stays; on a slider arrows step once, " +
+      "PageUp/PageDown more, Home/End go to the ends, if the page follows the convention: snapshot " +
+      "after), range (a slider's ends; =\"...\" is its value), " +
+      "options (a dropdown's choices), readonly (takes no typing; clicking it " +
+      "often opens the page's picker), aria-readonly (the page says not to type, typing still goes in), " +
+      "covered / partly covered (the words lie under a bar, button or dialog that stays put as the page " +
+      "scrolls: a person cannot see them now, and a click there hits the cover; scroll them out first). " +
+      "A line with no words and no name (12 DIV, 12 svg) may be an icon or an unlabeled image: look at it " +
+      "with includeImage; if its look does not tell, hover it with browser_move and snapshot again to read any tooltip.",
     {
       ...TARGET,
       tabIds: z
@@ -640,7 +941,7 @@ export function registerThinBrowserTools(
           targets.push({ windowId: win.windowId, tabId: id, title: win.tabs.find((t) => t.tabId === id)?.title });
         }
       } else {
-        const target = await resolveTarget(cdp, windowId, tabId);
+        const target = await resolveTarget(windowId, tabId);
         if (isTargetError(target)) return errorReply(target.error);
         const title =
           target.title ??
@@ -687,14 +988,15 @@ export function registerThinBrowserTools(
       for (const t of targets) {
         const shot = batch.snapshots.find((s) => s.tabId === t.tabId);
         if (!shot) {
-          const reason = batch.failures.find((f) => f.tabId === t.tabId)?.reason ?? "no snapshot came back";
+          const around = popupsAround(batch, t.windowId);
+          const reason = (batch.failures.find((f) => f.tabId === t.tabId)?.reason ?? "no snapshot came back") + (around.length ? `. ${around.join(". ")}` : "");
           if (targets.length === 1) return errorReply(`Snapshot failed: ${reason}`);
           content.push({ type: "text", text: `tabId: ${t.tabId}\nsnapshot failed: ${reason}` });
           continue;
         }
-        recordSnapshot(shot.tabId, shot.snapshotId, shot.emsnLines);
+        recordSnapshot(shot.tabId, shot.snapshotId, shot.emsns);
         rememberRendered(shot, readWholePage === true);
-        const text = describeShot(shot, includeImage, format, showLinks === true);
+        const text = describeShot(shot, includeImage, format, showLinks === true, popupsAround(batch, shot.windowId));
         const since = sinceByTab.get(t.tabId);
         content.push({ type: "text", text: changesSince ? changesOnly(text, since?.[0], since?.[1], noSince) : text });
         if (includeImage && shot.annotatedImage) {
@@ -710,11 +1012,12 @@ export function registerThinBrowserTools(
     "Read web pages; use it instead of a built-in fetch tool (WebFetch): it returns the page's " +
       "own text, not a summary, including pages built by scripts and sites the person is " +
       "signed in to. Each URL opens in a background tab of an existing " +
-      "window, the whole page is read and the tab closed again, so nothing is left open. " +
+      "window, the whole page is read and the tab closed again, so nothing is left open; tabIds " +
+      "reads tabs already open, as they stand. " +
       "Returns each page's text with no element numbers — to act on a page, open it with " +
-      "browser_new_tab instead. Links are marked [^3], with the addresses after the text. " +
-      `Each page gives up to ${READ_PAGE_MAX_CHARS} ` +
-      "characters and says how to read on. One page failing does not fail the others. Not for " +
+      "browser_new_tab instead. " +
+      `Each page gives up to ${READ_PAGE_MAX_CHARS} characters, fewer when reading several (${READ_PAGES_TOTAL_CHARS} in all), ` +
+      "and says how to read on. One page failing does not fail the others. Not for " +
       "search results URLs: engines often answer those with a captcha, so search by typing " +
       "into the engine's own search box.",
     {
@@ -722,16 +1025,26 @@ export function registerThinBrowserTools(
         .array(z.string())
         .min(1)
         .max(READ_PAGES_MAX)
+        .optional()
         .describe(`The pages to read, up to ${READ_PAGES_MAX}; they load in parallel.`),
+      tabIds: z
+        .array(z.string())
+        .min(1)
+        .max(READ_PAGES_MAX)
+        .optional()
+        .describe(
+          "Tabs already open to read as they are, with urls or instead: a page the person has open or signed in to, " +
+            "or one you worked in. They are left open; browser_get_window_info lists them.",
+        ),
       windowId: z
         .string()
         .optional()
-        .describe("Window to open the tabs in; defaults to the frontmost."),
+        .describe("Window to open the tabs for urls in; defaults to the frontmost."),
       timeoutMs: z
         .number()
         .optional()
         .describe(
-          `How long each page may take to load and draw, default ${READ_PAGE_TIMEOUT_MS}. A page still ` +
+          `How long each URL may take to load and draw, default ${READ_PAGE_TIMEOUT_MS}. A page still ` +
             "loading then is read as it stands, and says so.",
         ),
       from: z
@@ -745,32 +1058,51 @@ export function registerThinBrowserTools(
         .int()
         .min(100)
         .optional()
-        .describe(`Characters per page, default ${READ_PAGE_MAX_CHARS}.`),
+        .describe(`Characters per page; by default ${READ_PAGE_MAX_CHARS} for up to three pages, ${READ_PAGE_MIN_SHARE} each for ten.`),
+      showLinks: z
+        .boolean()
+        .optional()
+        .describe("Mark each link [^3] and list the addresses after the text, to follow links from the page. Off by default: addresses take many characters."),
     },
-    async ({ urls, windowId, timeoutMs, from, maxChars }) => {
-      const win = await resolveTarget(cdp, windowId, undefined);
-      if (isTargetError(win)) return errorReply(win.error);
+    async ({ urls = [], tabIds = [], windowId, timeoutMs, from, maxChars, showLinks }) => {
+      const count = urls.length + tabIds.length;
+      if (count === 0) return errorReply("Give urls to open and read, or tabIds of open tabs to read.");
+      if (count > READ_PAGES_MAX) return errorReply(`At most ${READ_PAGES_MAX} pages at once, urls and tabIds together.`);
+      const win = urls.length ? await resolveWindow(cdp, windowId) : undefined;
+      if (win && isTargetError(win)) return errorReply(win.error);
       const deadline = timeoutMs ?? READ_PAGE_TIMEOUT_MS;
       const started = Date.now();
+      const layout = tabIds.length ? await browserGetWindowInfo(cdp) : [];
+      const kept = tabIds.map((tabId) => ({ tabId, tab: findTab(layout, tabId) }));
 
       // TODO: put these tabs in a tab group of their own once the kernel has tab groups.
-      const opened = await Promise.all(
-        urls.map((url) =>
-          browserAddNewTab(cdp, {
-            windowId: win.windowId,
-            url,
-            foreground: false,
-            waitUntil: "load",
-            timeoutMs: deadline,
-          }),
-        ),
-      );
-      const tabIds = opened.map((r) => (r.data?.tabId ? String(r.data.tabId) : undefined));
+      const opened = win
+        ? await Promise.all(
+            urls.map((url) =>
+              browserAddNewTab(cdp, {
+                windowId: win.windowId,
+                url,
+                foreground: false,
+                // Not load: ads and trackers hold it back for the whole wait. The snapshot then waits
+                // for the screen to be quiet, so what scripts draw after the first paint is in it.
+                waitUntil: "firstPaint",
+                timeoutMs: deadline,
+              }),
+            ),
+          )
+        : [];
+      const openedIds = opened.map((r) => (r.data?.tabId ? String(r.data.tabId) : undefined));
 
       try {
-        const targets = tabIds.flatMap((tabId) =>
-          tabId ? [{ windowId: win.windowId, tabId, wholePage: true, href: true, image: false }] : [],
-        );
+        // A download leaves its tab blank: nothing to snapshot.
+        const downloads = opened.map((r) => r.data?.download as DownloadStarted | undefined);
+        const href = showLinks === true;
+        const targets = [
+          ...openedIds.flatMap((tabId, i) =>
+            tabId && !downloads[i] ? [{ windowId: win!.windowId, tabId, wholePage: true, href, image: false }] : [],
+          ),
+          ...kept.flatMap(({ tabId, tab }) => (tab ? [{ windowId: tab.windowId, tabId, wholePage: true, href, image: false }] : [])),
+        ];
         const batch =
           targets.length > 0
             ? await snapshotUntilDrawn(cdp, targets, started + deadline)
@@ -781,20 +1113,42 @@ export function registerThinBrowserTools(
             .flatMap((w) => w.tabs)
             .map((t) => [t.tabId, t.title]),
         );
+        const share = maxChars ?? readPageShare(count);
+        // Only on a first read of pages opened here: a tab of the person's is not scrolled.
+        const readable = openedIds.flatMap((tabId, i) => {
+          const shot = tabId && !downloads[i] ? batch?.snapshots.find((s) => s.tabId === tabId) : undefined;
+          return shot && shot.pageType !== "error" ? [shot] : [];
+        });
+        const grown = (from ?? 0) === 0 ? await grownWhenScrolled(cdp, readable) : new Map<string, [number, number]>();
+        const notRead = (tabId: string, head: string): string => {
+          const failure = batch?.failures.find((f) => f.tabId === tabId);
+          const reason =
+            failure?.empty && !snapshotRetryIsPointless(failure)
+              ? `the page loaded but had drawn nothing ${Date.now() - started} ms after it was opened. A page built by scripts may need longer (raise timeoutMs); otherwise it is empty`
+              : failure?.reason;
+          return `${head}\nnot read: ${reason ?? "no snapshot came back"}`;
+        };
 
         let read = 0;
         const blocks = urls.map((url, i) => {
-          const head = `=== ${i + 1}/${urls.length} ${url}`;
-          const tabId = tabIds[i];
+          const head = `=== ${i + 1}/${count} ${url}`;
+          const tabId = openedIds[i];
           if (!tabId) return `${head}\nnot read: ${opened[i].text}`;
+          const download = downloads[i];
+          if (download) {
+            return `${head}\nnot read: the address is a download, not a page: "${download.fileName}" (download id ${download.id}); browser_list_downloads shows where it is saved and whether it finished`;
+          }
           const shot = batch?.snapshots.find((s) => s.tabId === tabId);
           if (!shot) {
-            const failure = batch?.failures.find((f) => f.tabId === tabId);
-            const reason =
-              failure?.empty && !snapshotRetryIsPointless(failure)
-                ? `the page loaded but had drawn nothing ${Date.now() - started} ms after it was opened. A page built by scripts may need longer (raise timeoutMs); otherwise it is empty`
-                : failure?.reason;
-            return `${head}\nnot read: ${reason ?? "no snapshot came back"}`;
+            // Nothing committed: the tab is still blank, which the snapshot's own reason would put as an empty page.
+            return opened[i].data?.loadStatus === "timeout"
+              ? `${head}\nnot read: the site sent no page within ${deadline} ms (timeoutMs); it may be down or slow`
+              : notRead(tabId, head);
+          }
+          if (opened[i].data?.loadStatus === "failed" && shot.pageType === "error") {
+            // The browser's error page: its words are the reason (DNS_PROBE_FINISHED_NXDOMAIN...), not the page.
+            const said = renderWithLinks(shot.annotatedContent, { numbers: false }).text.replace(/^BUTTON .*$/gm, "").trim();
+            return `${head}\nnot read: the address could not be reached. The browser's error page says:\n${said}`;
           }
           read++;
           return describeReadPage({
@@ -805,16 +1159,45 @@ export function registerThinBrowserTools(
             opened: opened[i],
             deadline,
             from: from ?? 0,
-            maxChars: maxChars ?? READ_PAGE_MAX_CHARS,
+            maxChars: share,
+            links: href,
+            grew: grown.get(tabId),
           });
         });
+        for (const [k, { tabId, tab }] of kept.entries()) {
+          const head = `=== ${urls.length + k + 1}/${count} tab ${tabId}${tab ? ` ${tab.url}` : ""}`;
+          if (!tab) {
+            blocks.push(`${head}\nnot read: tab ${tabId} does not exist`);
+            continue;
+          }
+          const shot = batch?.snapshots.find((s) => s.tabId === tabId);
+          if (!shot) {
+            blocks.push(notRead(tabId, head));
+            continue;
+          }
+          read++;
+          blocks.push(describeReadPage({
+            url: tab.url,
+            head,
+            shot,
+            title: titles.get(tabId),
+            // Read as it stands: whatever loading it does is the page's own.
+            opened: { ok: true, text: "", data: { loadStatus: "loaded" } },
+            deadline,
+            from: from ?? 0,
+            maxChars: share,
+            links: href,
+            kept: true,
+          }));
+        }
 
+        const closed = urls.length ? (tabIds.length ? "; the tabs opened for urls are closed again" : "; their tabs are closed again") : "";
         return {
           isError: read === 0,
           content: [
             {
               type: "text" as const,
-              text: [`Read ${read} of ${urls.length} pages; their tabs are closed again.`, ...blocks].join("\n\n"),
+              text: [`Read ${read} of ${count} pages${closed}.`, ...blocks].join("\n\n"),
             },
           ],
         };
@@ -823,11 +1206,14 @@ export function registerThinBrowserTools(
           `Reading the pages failed: ${error instanceof Error ? error.message : String(error)}`,
         );
       } finally {
-        await Promise.allSettled(
-          tabIds.flatMap((tabId) =>
-            tabId ? [browserCloseTab(cdp, { windowId: win.windowId, tabId })] : [],
-          ),
-        );
+        // A window opened for the reading came with a blank tab: it goes too, leaving nothing open.
+        if (win) {
+          await Promise.allSettled(
+            [...openedIds, win.newTabId].flatMap((tabId) =>
+              tabId ? [browserCloseTab(cdp, { windowId: win.windowId, tabId })] : [],
+            ),
+          );
+        }
       }
     },
   );
@@ -863,14 +1249,14 @@ export function registerThinBrowserTools(
     {
       ...TARGET,
       snapshotId: SNAPSHOT_ID,
-      emsn: z.number().optional().describe("Element number from the snapshot."),
+      emsn: z.number().optional().describe("Element number from the snapshot; -1 a blank part of the page, with the latest snapshotId: closes a menu or popup that closes on a click outside it."),
       x: z.number().optional().describe("Fallback pixel X; only when no emsn fits."),
       y: z.number().optional().describe("Fallback pixel Y; only when no emsn fits."),
       button: z.enum(["left", "right", "middle"]).optional().describe("Default left."),
-      clickCount: z.number().optional().describe("2 for a double click."),
+      clickCount: z.number().int().min(1).max(3).optional().describe("1 (default) to 3: 2 a double click, 3 a triple click (selects a paragraph)."),
     },
     async ({ windowId, tabId, snapshotId, emsn, x, y, button, clickCount }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       const shown = checkEmsnShown(target.tabId, snapshotId, emsn);
       if (shown) return errorReply(shown);
@@ -893,10 +1279,12 @@ export function registerThinBrowserTools(
     "Type text into an element by its number (emsn), or into whatever has focus when no emsn " +
       "is given. Fails, typing nothing, when the field does not take focus. Also sets a " +
       "dropdown (SELECT, or its label): text is the option exactly as listed in its options; " +
+      "a text field with options (suggestions), filled whole (clearText, or it was empty): one of them exactly, " +
+      "filled in as a person picking it from the list does; " +
       "and a date (YYYY-MM-DD), time (HH:MM), date and time (YYYY-MM-DDTHH:MM), month (YYYY-MM), " +
       "week (YYYY-Www) or colour (#rrggbb) field, " +
-      "without opening a picker. Use this rather than clicking a SELECT: its list is not in " +
-      "snapshots.\n" +
+      "without opening a picker. Or click the field (a date field's button at its right end): when the " +
+      "next snapshot lists a picker, pick from it by number.\n" +
       "To edit a text field or editable area (a mail body, a rich-text editor) in the middle, give " +
       "one of before / after / replace / at with its emsn. Copy the words from its snapshot value " +
       "as they are written there: \\n for a line break, ¤ escapes kept; ‸ (the caret) and ⟦⟧ (the " +
@@ -904,12 +1292,24 @@ export function registerThinBrowserTools(
       "is typed and the places are listed. The text is read back afterwards and the reply quotes " +
       "the changed lines; if they differ (the editor reformatted it), it fails saying the text was " +
       "typed. Without these, text goes in at the caret; the element is clicked first unless focus is already in it.\n" +
-      "Text is typed key by key, about 50 characters a second: a few thousand take a minute or more, and the call waits for it.",
+      "Text is typed key by key, about 50 characters a second: a few thousand take a minute or more, and the call waits for it.\n" +
+      "Give method \"paste\" for long text, code, a block for a spreadsheet (\\t between cells, \\n between rows) and " +
+      "formatted text (format \"text/html\", text then being HTML: line breaks as <br> or <p>, pictures as <img src=\"URL\">): " +
+      "it goes in at once as a person pastes, no keys pressed, so a chat box does not send on its line breaks and a code " +
+      "editor does not indent or close brackets. The person's clipboard is untouched. When the page did not take the paste, " +
+      "type it instead (method left out).\n" +
+      "A \\n in text goes in as a character, no key pressed. To type several lines in a chat box, give " +
+      "newline \"Shift+Enter\" from the start: some chat boxes send on the default line break (ChatGPT). " +
+      "Some editors make no line that way: the call fails at the first line break and, when it says what " +
+      "was typed was taken out again, the field is as before, so send the whole text again with newline: " +
+      "the key the page says, else \"Enter\" in a post, mail, document or comment box, \"Shift+Enter\" in a chat box. " +
+      "When it says words it took were not typed back, they are no longer in the field and a message may have been " +
+      "sent: snapshot, then type what the field should hold in one go, with newline.",
     {
       ...TARGET,
-      snapshotId: SNAPSHOT_ID,
+      snapshotId: SNAPSHOT_ID_ALWAYS,
       text: z.string().describe("The text to type, as it is; empty with replace deletes."),
-      emsn: z.number().optional().describe("Element number to type into."),
+      emsn: z.number().optional().describe("Element number to type into; without one, typing goes where the snapshot's keyboard focus line says."),
       clearText: z
         .boolean()
         .optional()
@@ -924,11 +1324,27 @@ export function registerThinBrowserTools(
       at: z.enum(["start", "end"]).optional().describe("Type at the start or end of the element's text."),
       occurrence: z
         .number()
+        .int()
         .optional()
         .describe("Which place, from 1, when the words are in several; overlaps count."),
+      newline: z
+        .enum(["InsertNewline", "Enter", "Shift+Enter", "Ctrl+Enter", "Alt+Enter", "Meta+Enter"])
+        .optional()
+        .describe(
+          "How each \\n starts a line: InsertNewline makes the line Enter makes without a key; the others press that key. " +
+            "Left out: typed as a character. Not with method \"paste\".",
+        ),
+      method: z
+        .enum(["type", "paste"])
+        .optional()
+        .describe("\"type\" (default) key by key, about 20 ms a character (1000 take 20 s), or \"paste\" all at once: use it for long text."),
+      format: z
+        .enum(["text/plain", "text/html"])
+        .optional()
+        .describe("With method \"paste\": \"text/plain\" (default) or \"text/html\", text then being HTML."),
     },
-    async ({ windowId, tabId, snapshotId, text, emsn, clearText, pressEnter, before, after, replace, at, occurrence }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+    async ({ windowId, tabId, snapshotId, text, emsn, clearText, pressEnter, before, after, replace, at, occurrence, newline, method, format }) => {
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       const shown = checkEmsnShown(target.tabId, snapshotId, emsn);
       if (shown) return errorReply(shown);
@@ -945,6 +1361,9 @@ export function registerThinBrowserTools(
           replace,
           at,
           occurrence,
+          newline,
+          method,
+          format,
         }),
       );
     },
@@ -954,14 +1373,14 @@ export function registerThinBrowserTools(
     "browser_press_key",
     "Press keys, in order, where focus is: Escape closes a dialog on the page, Tab moves to the next field, " +
       "ArrowDown/Enter pick from a suggestion list, End or arrows move the caret before " +
-      "browser_input_text without emsn types there, Control+Z undoes. Not for typing text. Refused, " +
+      "browser_input_text without emsn types there, ControlOrMeta+Z undoes. Not for typing text. Refused, " +
       "nothing pressed: copy/cut/paste, and the browser's own shortcuts (use browser_close_tab, " +
       "browser_reload and so on). Replies once the page has handled the last key; it does not " +
       "say what the keys did, so snapshot to see. A list highlighted under the pointer counts " +
       "arrows from that item, which a snapshot does not show: to pick a given item, click it.",
     {
       ...TARGET,
-      snapshotId: SNAPSHOT_ID,
+      snapshotId: SNAPSHOT_ID_ALWAYS,
       keys: z
         .array(
           strictArgs("each entry of keys", {
@@ -969,9 +1388,10 @@ export function registerThinBrowserTools(
               .string()
               .describe(
                 'An event.key name, modifiers joined with "+": "Escape", "Enter", "Tab", "Shift+Tab", ' +
-                  '"ArrowDown", "Home", "End", "Backspace", "Delete", "Control+A", "Control+Z", or one ASCII character.',
+                  '"ArrowDown", "Home", "End", "Backspace", "Delete", "ControlOrMeta+A", "ControlOrMeta+Z", or one ASCII character. ' +
+                  "ControlOrMeta is Command on a Mac and Control elsewhere.",
               ),
-            repeatCount: z.number().optional().describe("Times in a row; default 1."),
+            repeatCount: z.number().int().optional().describe("Times in a row; default 1."),
           }),
         )
         .describe("At most 100 presses in all."),
@@ -980,12 +1400,13 @@ export function registerThinBrowserTools(
         .optional()
         .describe(
           "Focus this element first: clicked unless focus is already in it, so a button or link " +
-            "acts and a field's caret moves to the click. Leave out to press where focus is.",
+            "acts and a field's caret moves to the click; a slider marked also key is focused " +
+            "without a click, so its value stays. Leave out to press where focus is: the snapshot's keyboard focus line says where.",
         ),
       repeatDelayMs: z.number().optional().describe("Pause between presses, default 80."),
     },
     async ({ windowId, tabId, snapshotId, keys, emsn, repeatDelayMs }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       const shown = checkEmsnShown(target.tabId, snapshotId, emsn);
       if (shown) return errorReply(shown);
@@ -1015,12 +1436,13 @@ export function registerThinBrowserTools(
       all: z.boolean().optional().describe("All of the element's text (not the page). To select only your own part of a rich editor, use from/to."),
       occurrence: z
         .number()
+        .int()
         .optional()
         .describe("Which place, from 1, of select's or from's words when they are in several; overlaps count."),
-      toOccurrence: z.number().optional().describe("Which place of to's words after from, from 1."),
+      toOccurrence: z.number().int().optional().describe("Which place of to's words after from, from 1."),
     },
     async ({ windowId, tabId, snapshotId, emsn, select, from, to, all, occurrence, toOccurrence }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       const shown = checkEmsnShown(target.tabId, snapshotId, emsn);
       if (shown) return errorReply(shown);
@@ -1049,15 +1471,15 @@ export function registerThinBrowserTools(
       emsn: z.number().optional().describe("The scrollable element to scroll, from the snapshot; -1 for the page."),
       x: z.number().optional().describe("With y, a viewport point to scroll at instead of an emsn; with an emsn, a spot inside it."),
       y: z.number().optional().describe("See x."),
-      repeatCount: z.number().optional().describe("Repeat a deltaY/deltaX scroll this many times."),
+      repeatCount: z.number().int().optional().describe("Repeat a deltaY/deltaX scroll this many times."),
       repeatDelayMs: z.number().optional().describe("Pause between repeats, default 300."),
       speed: z.number().optional().describe("Percent of human hand speed, default 100. Changes duration, not distance."),
       timeoutMs: z.number().optional().describe("How long it may take to come to rest or arrive; default 7000, more with repeatCount."),
     },
     async ({ windowId, tabId, snapshotId, emsn, x, y, ...rest }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
-      if (snapshotId && emsn !== -1) {
+      if (snapshotId && emsn !== BLANK) {
         const shown = checkEmsnShown(target.tabId, snapshotId, emsn);
         if (shown) return errorReply(shown);
       }
@@ -1071,11 +1493,13 @@ export function registerThinBrowserTools(
     "browser_move",
     "Hover the pointer over an element, for a menu or a tooltip that only appears under it. " +
       "Whatever appears is not numbered until you take a fresh snapshot, so hover first, then " +
-      "snapshot, then act. The reply says where the pointer ended up.",
+      "snapshot, then act. A tooltip often shows a moment late: wait a second or two before that " +
+      "snapshot (in browser_batch, a browser_wait step after the hover). The reply says where the " +
+      "pointer ended up.",
     {
       ...TARGET,
       snapshotId: SNAPSHOT_ID,
-      emsn: z.number().optional().describe("Element to hover, from the snapshot."),
+      emsn: z.number().optional().describe("Element to hover, from the snapshot; -1 a blank part of the page, to move off a menu or card that shows under the pointer."),
       x: z
         .number()
         .optional()
@@ -1083,7 +1507,7 @@ export function registerThinBrowserTools(
       y: z.number().optional().describe("See x."),
     },
     async ({ windowId, tabId, snapshotId, emsn, x, y }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       const shown = checkEmsnShown(target.tabId, snapshotId, emsn);
       if (shown) return errorReply(shown);
@@ -1123,7 +1547,7 @@ export function registerThinBrowserTools(
         .describe("How long to rest at the far end before releasing."),
     },
     async ({ windowId, tabId, snapshotId, emsn, toEmsn, ...rest }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       for (const n of [emsn, toEmsn]) {
         const shown = checkEmsnShown(target.tabId, snapshotId, n);
@@ -1139,7 +1563,8 @@ export function registerThinBrowserTools(
     "browser_wait",
     "Wait a set time (durationMs, 100–10000 ms), or until a text is on the page (forText) or gone " +
       "from it (gone: true): every half second the screen and about 8000px around it are read, " +
-      "words, names and values alike, case and spacing aside. Fails when the time runs out " +
+      "words, names and values alike, as whole words, case and spacing aside; not what is being " +
+      "typed in the focused field. Fails when the time runs out " +
       "(timeoutMs, default 5000, at most 30000).",
     {
       ...TARGET,
@@ -1156,9 +1581,9 @@ export function registerThinBrowserTools(
         return reply(await browserWait(cdp, { durationMs }));
       }
       if (durationMs !== undefined) return errorReply("durationMs is for a set time; with forText give timeoutMs.");
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
-      return reply(await waitForText(cdp, target, forText, gone === true, timeoutMs));
+      return reply(await waitForText(cdp, target, forText, gone === true, timeoutMs, cancelled()));
     },
   );
 
@@ -1166,22 +1591,18 @@ export function registerThinBrowserTools(
 
   server.tool(
     "browser_navigate",
-    "Open a URL in a tab. Element numbers from before the navigation are void afterwards.",
+    "Open a URL in a tab; with no tab of yours open, in a new tab. Element numbers from before the navigation are void afterwards.",
     {
       ...TARGET,
       url: z.string().describe("The URL to open."),
-      waitUntil: z
-        .string()
-        .optional()
-        .describe("How far to wait for loading: commit, title, firstPaint or load."),
+      waitUntil: WAIT_UNTIL,
       timeoutMs: z.number().optional().describe("How long to wait for the load."),
     },
     async ({ windowId, tabId, url, waitUntil, timeoutMs }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId, true);
       if (isTargetError(target)) return errorReply(target.error);
-      return reply(
-        await browserNavigate(cdp, { ...target, url, waitUntil, timeoutMs }),
-      );
+      const { note, ...at } = target;
+      return reply(withNote(note, await browserNavigate(cdp, { ...at, url, waitUntil, timeoutMs })));
     },
   );
 
@@ -1191,7 +1612,7 @@ export function registerThinBrowserTools(
       "can go back; calling this when it cannot will fail.",
     { ...TARGET },
     async ({ windowId, tabId }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       return reply(await browserGoBack(cdp, target));
     },
@@ -1202,7 +1623,7 @@ export function registerThinBrowserTools(
     "Go forward one step in this tab's history.",
     { ...TARGET },
     async ({ windowId, tabId }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       return reply(await browserGoForward(cdp, target));
     },
@@ -1211,21 +1632,30 @@ export function registerThinBrowserTools(
   server.tool(
     "browser_reload",
     "Reload the tab. Element numbers from before the reload are void afterwards.",
-    { ...TARGET },
-    async ({ windowId, tabId }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+    {
+      ...TARGET,
+      resubmitForm: z
+        .boolean()
+        .optional()
+        .describe(
+          "A page reached by submitting a form is not reloaded unless this is true, since reloading sends the form again. " +
+            "True only when sending it again just asks again (a search, filter, query or list page); never after an order, " +
+            "a payment, a message or a post.",
+        ),
+    },
+    async ({ windowId, tabId, resubmitForm }) => {
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
-      return reply(await browserReload(cdp, target));
+      return reply(await browserReload(cdp, { ...target, resubmitForm }));
     },
   );
 
   server.tool(
     "browser_stop_loading",
-    "Stop the page loading in this tab, like the browser's stop button. This is about page " +
-      "loading only. To stop a running browser_run_task, use browser_stop_task.",
+    "Stop the page loading in this tab, like the browser's stop button.",
     { ...TARGET },
     async ({ windowId, tabId }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       return reply(await browserStopLoading(cdp, target));
     },
@@ -1243,15 +1673,15 @@ export function registerThinBrowserTools(
         .optional()
         .describe("Window to open it in; defaults to the frontmost."),
       foreground: z.boolean().optional().describe("Bring the new tab to the front."),
-      waitUntil: z.string().optional().describe("How far to wait for loading."),
+      waitUntil: WAIT_UNTIL,
       timeoutMs: z.number().optional().describe("How long to wait for the load."),
     },
     async ({ windowId, ...rest }) => {
-      const target = await resolveTarget(cdp, windowId, undefined);
-      if (isTargetError(target)) return errorReply(target.error);
-      return reply(
-        await browserAddNewTab(cdp, { windowId: target.windowId, ...rest }),
-      );
+      const win = await resolveWindow(cdp, windowId);
+      if (isTargetError(win)) return errorReply(win.error);
+      const opened = await browserAddNewTab(cdp, { windowId: win.windowId, ...rest });
+      touch(opened.data?.tabId);
+      return reply(opened);
     },
   );
 
@@ -1278,6 +1708,7 @@ export function registerThinBrowserTools(
           }`,
         );
       }
+      touch(tabId);
       return {
         content: [{ type: "text" as const, text: `Tab ${tabId} is now in front${note}.` }],
       };
@@ -1294,7 +1725,7 @@ export function registerThinBrowserTools(
       "browser_close_window.",
     { ...TARGET },
     async ({ windowId, tabId }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       shownByTab.delete(target.tabId);
       return reply(await browserCloseTab(cdp, target));
@@ -1309,7 +1740,11 @@ export function registerThinBrowserTools(
       hideWindow: z.boolean().optional().describe("Keep the window off screen."),
       incognito: z.boolean().optional().describe("Open an incognito window."),
     },
-    async (params) => reply(await browserNewWindow(cdp, params)),
+    async (params) => {
+      const opened = await newWindowInProfile(cdp, params);
+      touch(opened.data?.tabId);
+      return reply(opened);
+    },
   );
 
   server.tool(
@@ -1363,7 +1798,7 @@ export function registerThinBrowserTools(
       "The reply gives the mute state read back from the tab.",
     { ...TARGET, muted: z.boolean().describe("true mutes, false unmutes.") },
     async ({ windowId, tabId, muted }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       return reply(await browserSetAudioMuted(cdp, { ...target, muted }));
     },
@@ -1373,22 +1808,108 @@ export function registerThinBrowserTools(
 
   server.tool(
     "browser_close_popup_bubble",
-    "Answer the popup blocking a tab (permission bubbles, dialogs). browser_take_snapshot " +
+    "Answer the popup blocking a tab (permission bubbles, dialogs, a page's own confirm or prompt). browser_take_snapshot " +
       "reports which popups are open and what each one accepts. When unsure use dismiss: it " +
       "refuses without writing a decision into the browser profile, where it would outlive " +
       "the task.",
     {
       ...TARGET,
       action: z
-        .enum(["allowOnce", "allow", "deny", "dismiss", "ignore"])
+        .enum(["accept", "allowOnce", "allow", "deny", "dismiss", "ignore"])
         .optional()
-        .describe("Default dismiss, the most conservative one."),
+        .describe("Default dismiss, the most conservative one. On a page's own confirm or prompt (pageDialog): accept is OK, dismiss Cancel."),
+      promptText: z
+        .string()
+        .optional()
+        .describe("For a page's prompt with accept: the text to answer; without it, the text already in its box."),
     },
-    async ({ windowId, tabId, action }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+    async ({ windowId, tabId, action, promptText }) => {
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
-      return reply(await browserClosePopupBubble(cdp, { ...target, action }));
+      return reply(await browserClosePopupBubble(cdp, { ...target, action, promptText }));
     },
+  );
+
+  // ------------------------------------------------------------ Files
+
+  server.tool(
+    "browser_choose_files",
+    "Give a page the files it asks for, to upload, attach or open them, or say where to save. " +
+      "Click the site's own upload, attach, open or save button: no system dialog opens, and the " +
+      "snapshot shows a \"file chooser open\" line with its mode (single, multiple, folder or " +
+      "save) and the file types the page accepts. Downloads that ask where to save, and the PDF " +
+      "viewer's download button, show it too. The line can show a second after the click: when " +
+      "it is not there, snapshot again before clicking again. Find the files with " +
+      "browser_list_files and pass their absolute paths here; the page gets them as if the person " +
+      "had picked them. When the button opens nothing, click the file field (INPUT:file) the " +
+      "snapshot shows at the same place; never type a path into one. In folder mode give one " +
+      "folder. In save mode give one path shorter than 248 characters: a missing folder is " +
+      "made, an existing file replaced. When the line says the page gets the file itself, the " +
+      "page can change it later without asking. Refused, the chooser staying open, when a path " +
+      "is relative or missing or does not fit the mode, or is a place or file type the browser " +
+      "keeps pages from (system folders, .exe). Cancel with browser_close_popup_bubble. A file " +
+      "field the snapshot shows then lists the chosen names.",
+    {
+      ...TARGET,
+      paths: z
+        .array(z.string().min(1))
+        .min(1)
+        .describe("Absolute paths on this computer: one file for single, any number for multiple, one folder for folder, the path to save to for save."),
+    },
+    async ({ windowId, tabId, paths }) => {
+      const target = await resolveTarget(windowId, tabId);
+      if (isTargetError(target)) return errorReply(target.error);
+      return reply(await browserChooseFiles(cdp, { ...target, paths }));
+    },
+  );
+
+  server.tool(
+    "browser_list_files",
+    "List files on this computer, to find the ones to give a page with browser_choose_files. " +
+      "Without path it lists places to start from: Desktop, Documents, Downloads (where this " +
+      "browser saves), Pictures and the drives. With path it lists that folder, one line per " +
+      "entry with its size and time, newest first. Names, sizes and times only; no file is " +
+      "opened. To search, give pattern: \"*.pdf\" in this folder, \"**/*invoice*\" up to 5 " +
+      "levels below. types takes a file chooser's types as they are.",
+    {
+      path: z.string().min(1).optional().describe("An absolute folder path. Left out: the places to start from."),
+      pattern: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("Name pattern, any case: \"*.pdf\" this folder only, \"**/*.pdf\" up to 5 levels below too."),
+      types: z
+        .array(z.string().min(1))
+        .optional()
+        .describe("Only files of these types (\".pdf\", \"image/*\"); folders are still listed."),
+      sortBy: z
+        .enum(["modified", "name", "size"])
+        .optional()
+        .describe("\"modified\" (default, newest first), \"name\" or \"size\" (largest first)."),
+      limit: z.number().int().min(1).max(1000).optional().describe("Entries per page, default 100."),
+      cursor: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("For the next page: the cursor the last reply gave, with the same other parameters."),
+      showHidden: z
+        .boolean()
+        .optional()
+        .describe("Also hidden and system files, and the folders a ** search skips (node_modules, names starting with \".\")."),
+    },
+    async (args) => reply(await browserListFiles(cdp, args)),
+  );
+
+  server.tool(
+    "browser_list_downloads",
+    "List this browser's latest downloads, newest first: id, file name, state, size, start time " +
+      "and where it is saved. A download a click set off shows in the tab's next snapshot by id, " +
+      "and browser_navigate, browser_new_tab and browser_read_pages say when a URL is a download; follow them here. A download the " +
+      "browser holds as possibly harmful waits for a person; you cannot keep it.",
+    {
+      limit: z.number().int().min(1).max(100).optional().describe("How many, default 10."),
+    },
+    async (args) => reply(await browserListDownloads(cdp, args)),
   );
 
   server.tool(
@@ -1414,8 +1935,9 @@ export function registerThinBrowserTools(
               .record(z.string(), z.any())
               .optional()
               .describe(
-                "That tool's own arguments, without windowId/tabId. In place of emsn, find " +
-                  "{text, tag?, nth?}: the element showing that text (words, name, value or hint; " +
+                "That tool's own arguments, without windowId/tabId: browser_wait {durationMs} or {forText}, " +
+                  "browser_scroll {deltaY} or {toY}, browser_press_key {keys: [{key}]}. In place of emsn, find " +
+                  "{text, tag?, nth?}: the element showing that text as whole words (its words, name, value or hint; " +
                   "the innermost, an exact match first) in a snapshot taken at that step, the " +
                   "screen and about 8000px around it. Several " +
                   "matching fail the step, listing them: add tag (BUTTON, A, INPUT...) or nth (from 1).",
@@ -1436,19 +1958,29 @@ export function registerThinBrowserTools(
             "in; the whole of it, saying why, when there is none to compare with (another page, " +
             "no snapshotId) or the changes would be longer. none: no snapshot.",
         ),
+      showLinks: z.boolean().optional().describe("The snapshot after the steps lists link addresses, as browser_take_snapshot's showLinks. Not with snapshot: changes."),
+      includeImage: z.boolean().optional().describe("The snapshot after the steps comes with its screenshot, as browser_take_snapshot's includeImage."),
     },
-    async ({ windowId, tabId, snapshotId, actions, snapshot }) => {
+    async ({ windowId, tabId, snapshotId, actions, snapshot, showLinks, includeImage }) => {
+      if (snapshot === "changes" && showLinks) {
+        return errorReply("snapshot: changes compares the plain lines; ask for it without showLinks.");
+      }
       // Held now: the snapshots a long wait takes push it out of the kept ones.
       const before = snapshotId ? renderedById.get(snapshotId) : undefined;
-      const target = await resolveTarget(cdp, windowId, tabId);
-      if (isTargetError(target)) return errorReply(target.error);
-      const lines: string[] = [];
+      const resolved = await resolveTarget(windowId, tabId, actions[0]?.tool === "browser_navigate");
+      if (isTargetError(resolved)) return errorReply(resolved.error);
+      const { note, ...target } = resolved;
+      const lines: string[] = note ? [note] : [];
       let failed = false;
       const once = "windowId and tabId are given once, for the whole batch";
       // Where the page changed or navigated: steps after it that aim by number were planned on a
       // page that is gone, so the batch stops at the first of them. Waits and finds still run.
       let changed: { at: number; navigated: boolean } | undefined;
       for (const [i, step] of actions.entries()) {
+        if (cancelled()?.aborted) {
+          lines.push(`Cancelled before step ${i + 1}: it and the later ones were not run.`);
+          return { isError: true, content: [{ type: "text" as const, text: lines.join("\n") }] };
+        }
         if (changed && aimsWithNumbers(step.args)) {
           lines.push(
             changed.navigated
@@ -1467,7 +1999,9 @@ export function registerThinBrowserTools(
           return !skip;
         };
         let args: Record<string, unknown> = step.args ?? {};
-        let stepSnapshotId = typeof args.snapshotId === "string" && args.snapshotId.trim() ? args.snapshotId : snapshotId;
+        const own = typeof args.snapshotId === "string" && args.snapshotId.trim() ? args.snapshotId : undefined;
+        let stepSnapshotId =
+          own ?? (aimsWithNumbers(args) || args.find !== undefined ? snapshotId : (latestByTab.get(target.tabId) ?? snapshotId));
         const shape = shapes.get(step.tool);
         let found = "";
         if (args.find !== undefined) {
@@ -1486,17 +2020,17 @@ export function registerThinBrowserTools(
             break;
           }
           const shot = await lookAt(cdp, target);
-          const hit = typeof shot === "string" ? { error: `no snapshot to find it in: ${shot}` } : findElement(shot.rendered, f.data);
+          const hit = typeof shot === "string" ? { error: `no snapshot to find it in: ${shot}` } : findElement(shownLines(shot.annotatedContent), f.data);
           if ("error" in hit) {
             if (fails(hit.error)) break;
             continue;
           }
           // Found by our rule in a snapshot the host never saw, so it is recorded as shown.
           const seen = shot as TabSnapshot;
-          recordSnapshot(seen.tabId, seen.snapshotId, seen.emsnLines);
+          recordSnapshot(seen.tabId, seen.snapshotId, seen.emsns);
           args = { ...rest, emsn: hit.emsn };
           stepSnapshotId = seen.snapshotId;
-          found = ` (found emsn ${hit.emsn})`;
+          found = ` (found emsn ${hit.emsn}: ${hit.shown})`;
         }
         // Held to the tool's own schema as a single call is; the batch gives the window and tab.
         if (shape) {
@@ -1532,10 +2066,15 @@ export function registerThinBrowserTools(
       }
       const done = { type: "text" as const, text: lines.join("\n") };
       if (snapshot === "none") return { isError: failed, content: [done] };
-      const shot = await handlers.get("browser_take_snapshot")!({ ...target });
-      const texts = shot.content.map((c) => c.text ?? "");
-      if (snapshot === "changes" && !shot.isError) texts[0] = changesOnly(texts[0], snapshotId, before);
-      return { isError: failed, content: [done, ...texts.map((text) => ({ type: "text" as const, text }))] };
+      // Some clients join the blocks with nothing between them.
+      done.text += "\n";
+      const shot = await handlers.get("browser_take_snapshot")!({ ...target, showLinks, includeImage: includeImage === true });
+      const content = shot.content.map((c) => ({ ...c }));
+      if (snapshot === "changes" && !shot.isError && content[0]?.type === "text") {
+        content[0].text = changesOnly(content[0].text ?? "", snapshotId, before);
+      }
+      // The snapshot tool's blocks as it made them: text, and the screenshot when asked for.
+      return { isError: failed, content: [done, ...(content as CallToolResult["content"])] };
     },
   );
 
@@ -1545,8 +2084,8 @@ export function registerThinBrowserTools(
       "anything only a person can do — a password, a code sent to them, a captcha, proving who " +
       "they are — because while the agent drives the tab their physical input does not reach " +
       "the page at all. The window is brought on screen. While the person has it, every " +
-      "command on that tab fails except browser_take_snapshot, which is how you tell when they " +
-      "are done. Call browser_stop_human_control to resume.",
+      "command on that tab fails except browser_take_snapshot and browser_wait, which is how you tell " +
+      "when they are done: wait for a text the page shows afterwards. Call browser_stop_human_control to resume.",
     {
       ...TARGET,
       showWindow: z
@@ -1555,7 +2094,7 @@ export function registerThinBrowserTools(
         .describe("Bring the window on screen. Default true; leave it on."),
     },
     async ({ windowId, tabId, showWindow }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       return reply(await browserStartHumanControl(cdp, { ...target, showWindow }));
     },
@@ -1563,11 +2102,12 @@ export function registerThinBrowserTools(
 
   server.tool(
     "browser_stop_human_control",
-    "Take the tab back and resume automating it. A handover the agent started can be ended " +
-      "freely; if the person took the tab over themselves, they are asked first and may refuse.",
+    "Take the tab back and resume automating it. A tab you handed over with " +
+      "browser_start_human_control comes back at once; for any other tab the person is asked " +
+      "first and may refuse.",
     { ...TARGET },
     async ({ windowId, tabId }) => {
-      const target = await resolveTarget(cdp, windowId, tabId);
+      const target = await resolveTarget(windowId, tabId);
       if (isTargetError(target)) return errorReply(target.error);
       return reply(await browserStopHumanControl(cdp, target));
     },

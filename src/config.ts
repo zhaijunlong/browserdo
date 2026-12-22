@@ -1,18 +1,26 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import os from "node:os";
+import { existsSync } from "node:fs";
 import path from "node:path";
+import { appDataDir, browserDoDataDir } from "./app_data_dir.js";
+import { readRegistryString } from "./registry.js";
 
 /**
  * Configurable constants and hard-coded paths, in one place. Most can be overridden by an
  * environment variable.
  */
 
+export { appDataDir };
+
 /** BrowserDo's own files on this computer: the debug log, the record of installed skills. */
-export const BROWSERDO_DATA_DIR = path.join(
-  process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local"),
-  "Embiody", "BrowserDo",
-);
+export const BROWSERDO_DATA_DIR = browserDoDataDir();
+
+/**
+ * Written by the browser at every start and left by its uninstaller: where the browser is
+ * (embiody.exe, or the .app on a Mac). See install_record. EMBIODY_INSTALLATION_FILE moves it for tests only.
+ */
+export const EMBIODY_INSTALLATION_FILE =
+  process.env.EMBIODY_INSTALLATION_FILE ?? path.join(appDataDir("local"), "Embiody", "installation.json");
 
 /** Debug log file: URLs and steps, never page content or the task text. EMBIODY_DEBUG_LOG moves it for tests only. */
 export const DEBUG_LOG_PATH =
@@ -24,20 +32,10 @@ export const DEBUG_LOG_PATH =
  */
 export const SAVE_SNAPSHOTS = process.env.EMBIODY_SAVE_SNAPSHOTS === "1";
 
-/** Where saved snapshots, and the EMBIODY_LOG_PROMPT dumps, land. */
+/** Where saved snapshots land. */
 export const SNAPSHOT_DIR =
   process.env.EMBIODY_SNAPSHOT_DIR ??
   path.join(process.cwd(), "run", "browser_data");
-
-/**
- * Write each round's full prompt and raw reply to disk. Off by default: a prompt is over ten
- * thousand characters and one per round fills the log fast.
- *
- * It is the only way to answer "why did the model pick that emsn" — debug.log records the
- * outcome of a decision, not what the model saw. Lands in SNAPSHOT_DIR beside that round's
- * screenshots, with the round in the filename.
- */
-export const LOG_PROMPT = process.env.EMBIODY_LOG_PROMPT === "1";
 
 /** Where Windows records an installed embiody.exe (App Paths): a per-user install first, then per-machine. */
 export const EMBIODY_APP_PATHS_KEYS = [
@@ -57,9 +55,37 @@ export const EMBIODY_GITHUB_DOWNLOAD_BASE =
  * the Claude plugin sets BROWSERDO_CHANNEL in claude/plugin/.mcp.json.
  */
 export const EMBIODY_CHANNEL = process.env.BROWSERDO_CHANNEL || "NPMX";
-export const EMBIODY_INSTALLER_NAME = `EmbiodySetup-Offline-${EMBIODY_CHANNEL}.exe`;
+/** The installer for this system: a Windows setup program, or on a Mac a dmg holding Embiody.app. */
+export const EMBIODY_INSTALLER_NAME = process.platform === "darwin"
+  ? `Embiody-mac-arm64-${EMBIODY_CHANNEL}.dmg`
+  : `EmbiodySetup-Offline-${EMBIODY_CHANNEL}.exe`;
 
-/** The fallback source. Release page; the `latest=<url>` line in its Overview points at the newest installer. */
+let system: "windows" | "mac" | null | undefined;
+
+/**
+ * Which build of the browser runs on this computer: Windows, a Mac with Apple silicon (there is no
+ * Intel build), or none. Asks sysctl, not process.arch, which says x64 for a Node under Rosetta.
+ */
+export function browserSystem(): "windows" | "mac" | null {
+  if (system !== undefined) return system;
+  if (process.platform === "win32") return (system = "windows");
+  if (process.platform !== "darwin") return (system = null);
+  try {
+    // By full path: without /usr/sbin on PATH, an Apple silicon Mac would pass for an Intel one.
+    system = execFileSync("/usr/sbin/sysctl", ["-n", "hw.optional.arm64"], { encoding: "utf8" }).trim() === "1" ? "mac" : null;
+  } catch {
+    system = null; // An Intel Mac has no such key.
+  }
+  return system;
+}
+
+/** The Apple team that signs the Mac dmg (Developer ID Application: SELECTIOUS PTY LTD). */
+export const EMBIODY_MAC_TEAM_ID = "56HJV346NY";
+
+/**
+ * The fallback source. Release page; the `latest=<url>` line in its Overview points at the newest
+ * installer, whose release folder holds every system's installer.
+ */
 export const EMBIODY_RELEASES_PAGE_URL =
   "https://cnb.cool/selectious/embiody/release/embiody_releases/-/releases/tag/ReleaseList";
 
@@ -76,7 +102,7 @@ function devUserDataDir(exePath: string): string {
     .update(path.resolve(exePath).toLowerCase())
     .digest("hex")
     .slice(0, 8);
-  return path.join(process.env.APPDATA ?? "", "embiody", `AgentUser-dev-${tag}`);
+  return path.join(appDataDir("roaming"), "embiody", `AgentUser-dev-${tag}`);
 }
 
 /**
@@ -90,16 +116,8 @@ export const SHARED_PROFILE =
 /** The UserDataDir policy, machine before user as the browser reads it (install_static/user_data_dir.cc). */
 function userDataDirPolicy(): string | null {
   for (const root of ["HKLM", "HKCU"]) {
-    try {
-      const out = execFileSync("reg", ["query", `${root}\\SOFTWARE\\Policies\\Embiody\\Embiody`, "/v", "UserDataDir"], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      const value = out.match(/UserDataDir\s+REG_(?:EXPAND_)?SZ\s+(.+)/)?.[1].trim();
-      if (value) return value;
-    } catch {
-      // Not set.
-    }
+    const value = readRegistryString(`${root}\\SOFTWARE\\Policies\\Embiody\\Embiody`, "UserDataDir")?.trim();
+    if (value) return value;
   }
   return null;
 }
@@ -117,26 +135,56 @@ export function expandPolicyPath(value: string, env: NodeJS.ProcessEnv = process
 }
 
 /**
- * The person's own user data folder: the policy's if one is set, else the browser's default
- * (install_static/user_data_dir.cc), the same for per-user and per-machine installs.
+ * The person's own user data folder: the policy's if one is set, else the browser's default,
+ * the same for per-user and per-machine installs: install_static/user_data_dir.cc on Windows,
+ * chrome_paths_mac.mm on a Mac (no "User Data" level there).
  */
 export function sharedUserDataDir(policy: string | null = userDataDirPolicy()): string {
   if (policy) return expandPolicyPath(policy);
-  const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
-  return path.join(localAppData, "Embiody", "Embiody", "User Data");
+  const dir = path.join(appDataDir("local"), "Embiody", "Embiody");
+  return process.platform === "darwin" ? dir : path.join(dir, "User Data");
 }
 
-/** Precedence: the browser.userDataDir setting > derived from exePath > the person's own. */
+export interface ChosenBrowser {
+  exe: string;
+  userDataDir: string;
+  /** The profile's folder name in userDataDir: Default, Profile 1. */
+  profile: string;
+}
+
+/**
+ * The browser the person clicked Connect in, which the entry names: still their own browser, shared
+ * with them. Null when it names none, or its exe is gone: the installed browser on the default folder
+ * and its Default profile. A profile whose folder is gone (the person deleted it) is Default: the
+ * browser would make an empty one by that name.
+ */
+export function chosenBrowser(env: NodeJS.ProcessEnv = process.env): ChosenBrowser | null {
+  const exe = env.EMBIODY_BROWSER_EXE?.trim();
+  const userDataDir = env.EMBIODY_BROWSER_USER_DATA_DIR?.trim();
+  const named = env.EMBIODY_BROWSER_PROFILE?.trim();
+  if (!exe || !userDataDir || !named || !existsSync(exe)) return null;
+  const profile = existsSync(path.join(userDataDir, named)) ? named : "Default";
+  return { exe, userDataDir, profile };
+}
+
+/** The profile an agent works in: the windows it takes and opens are this profile's. */
+export function browserProfile(env: NodeJS.ProcessEnv = process.env): string {
+  return chosenBrowser(env)?.profile ?? "Default";
+}
+
+/** Precedence: the browser.userDataDir setting > derived from exePath > the one the entry names > the person's own. */
 export const EMBIODY_USER_DATA_DIR =
   process.env.EMBIODY_USER_DATA_DIR?.trim() ||
-  (SHARED_PROFILE ? sharedUserDataDir() : devUserDataDir(process.env.EMBIODY_EXE_PATH!.trim()));
+  (SHARED_PROFILE
+    ? (chosenBrowser()?.userDataDir ?? sharedUserDataDir())
+    : devUserDataDir(process.env.EMBIODY_EXE_PATH!.trim()));
 
 /**
  * Reset the profile to a fixed starting state before every launch. Off by default.
  *
- * Pages remember the last run in the profile (cookies, localStorage), so one round's mistake
- * is inherited by the next: three consecutive runs once each started from a different date
- * left behind by the run before, which makes comparing models across them meaningless.
+ * Pages remember the last run in the profile (cookies, localStorage), so one run's leftovers
+ * carry into the next: three consecutive runs once each started from a different date left
+ * behind by the run before, so they could not be compared.
  *
  * This only clears; with EMBIODY_PROFILE_BASELINE it then copies a fixed snapshot back, to
  * reproduce the "with leftovers" case on purpose.
@@ -163,22 +211,6 @@ export const CDP_COMMAND_TIMEOUT_MS = Number(
 );
 
 /**
- * Send the model the raw image alongside the annotated one. On by default; only "0" turns it off.
- *
- * The annotated image is not a superset of the raw one: the number labels cover the elements
- * they label (adjacent numbers overlap on dense controls and the text underneath becomes
- * unreadable), and it is not complete (one snapshot had 138 emsn in annotatedContent while the
- * main search button carried no label at all). Numbers come from annotatedContent, never the
- * image.
- *
- * The two are pixel aligned, so the model can cross-reference by coordinate. Cost: images are
- * 8% of the prompt, so one more adds about 8% of input. Turning it off saves no capture: the
- * annotated image still takes the screenshot.
- */
-export const SNAPSHOT_RETURN_IMAGE =
-  (process.env.EMBIODY_SNAPSHOT_RETURN_IMAGE ?? "1") !== "0";
-
-/**
  * Whole-command deadline for one snapshot; the kernel default is 7000.
  *
  * The kernel splits it: everything except a 2-second capture reserve goes to waiting for load,
@@ -191,75 +223,4 @@ export const SNAPSHOT_RETURN_IMAGE =
 export const SNAPSHOT_TIMEOUT_MS = Math.max(
   0,
   Number(process.env.EMBIODY_SNAPSHOT_TIMEOUT_MS ?? 7000),
-);
-
-/**
- * How many rounds in a row the same "next step" may appear. The count also requires the page
- * to be byte-for-byte unchanged; see BrowserRuntimeMemory.targetRepeatIfAdopted.
- *
- * This is the runtime's backstop, not advice to the model. The prompt already asks it to change
- * approach after three rounds without progress, but weaker models measurably do not: one spun
- * on the same leaf for 6 rounds, changing emsn and claiming completion each time, with the page
- * never changing.
- *
- * The test is `repeat <= MAX`, so the runtime only acts on round 4 — the model still gets one
- * round to handle it itself.
- */
-export const MAX_SAME_TARGET_ROUNDS = Math.max(
-  2,
-  Number(process.env.EMBIODY_MAX_SAME_TARGET_ROUNDS ?? 3),
-);
-
-/**
- * How many actions may run in one round.
- *
- * Every action in a batch bets on the same snapshot, and the later the action, the likelier
- * that snapshot no longer holds. The cap on screenshots (20) can be generous because extra
- * captures only cost tokens; an extra action is another bet on possibly stale knowledge.
- *
- * 5 is too tight: an ordinary form batch (origin, destination, dates, search) sits right at
- * that cap. A batch runs in order and stops at the
- * first error, so extra actions are never run blindly.
- */
-export const MAX_ACTIONS_PER_ROUND = Math.max(
-  1,
-  Number(process.env.EMBIODY_MAX_ACTIONS_PER_ROUND ?? 10),
-);
-
-/**
- * Wait before retrying a failed snapshot. Configurable rather than hard-coded so tests can run
- * fast — a hard-coded wait once made a clamp test really sleep 10 seconds. Only a
- * non-deterministic failure reaches here.
- */
-export const SNAPSHOT_RETRY_DELAY_MS = Number(
-  process.env.EMBIODY_SNAPSHOT_RETRY_DELAY_MS ?? 2000,
-);
-
-/**
- * Wait after an action for the page to settle. Navigation gets longer.
- *
- * Most of this is duplicated work — the browserTakeSnapshot that follows waits for load by
- * itself (5 seconds by default) — **but it cannot go to 0**: a snapshot waits for the load
- * event, and a JS re-render triggered by a click has no load event. That is the one case this
- * covers.
- *
- * **1000 is too tight.** Capturing one second after a channel switch gave a snapshot
- * with the target fields not yet rendered; the model settled for a neighbouring number and
- * typed into the wrong element. The arithmetic: 1.5 extra seconds against a round of roughly 19
- * is 8%, while waiting too little once cost about 130 seconds.
- */
-export const POST_ACTION_WAIT_MS = Number(
-  process.env.EMBIODY_POST_ACTION_WAIT_MS ?? 2500,
-);
-export const POST_NAVIGATE_WAIT_MS = Number(
-  process.env.EMBIODY_POST_NAVIGATE_WAIT_MS ?? 6000,
-);
-
-/**
- * Pause between rounds. **0 by default**: a model call of a dozen seconds follows immediately,
- * and settling is already handled above. The field stays so a site that needs deliberate
- * slowing down (rate limiting) has somewhere to configure it.
- */
-export const ROUND_INTERVAL_MS = Number(
-  process.env.EMBIODY_ROUND_INTERVAL_MS ?? 0,
 );

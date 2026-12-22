@@ -13,6 +13,7 @@ import assert from "node:assert/strict";
 
 import {
   collectEmsn,
+  renderFocus,
   renderPagePosition,
   renderAnnotatedContent,
   renderWithLinks,
@@ -527,7 +528,7 @@ test("bbox never appears in the rendered output — coordinates are used and dis
 });
 
 test("what will not parse is returned unchanged — verbose JSON beats a blank", () => {
-  // A blank means the model is blind for that round, which is far worse than spending tokens.
+  // A blank leaves the model blind for that snapshot, which is far worse than spending tokens.
   assert.equal(renderAnnotatedContent("{not valid JSON"), "{not valid JSON");
 });
 
@@ -535,7 +536,7 @@ test("a null among children does not blow up — this tree comes from JSON.parse
   const out = renderAnnotatedContent({
     children: [null, node({ emsn: "1", node_name: "P", text_runs: [text("alpha")] })],
   });
-  assert.equal(out, '1 P "alpha"', "one malformed spot must not blind the whole round");
+  assert.equal(out, '1 P "alpha"', "one malformed spot must not blind the whole snapshot");
 });
 
 test("children that is not an array counts as no children, and does not blow up", () => {
@@ -568,7 +569,7 @@ test("accepts both a JSON string and an already-parsed object", () => {
   );
 });
 
-test("indentation is capped so deep nesting does not blow out the line start", () => {
+test("indentation follows nesting however deep: a cap would put what is inside beside it", () => {
   let deep: ReturnType<typeof node> = node({
     emsn: "99",
     node_name: "SPAN",
@@ -579,16 +580,16 @@ test("indentation is capped so deep nesting does not blow out the line start", (
   }
   const last = renderAnnotatedContent(deep).split("\n").at(-1)!;
   const tabs = last.length - last.trimStart().length;
-  assert.ok(tabs <= 3, `indented ${tabs} levels; the cap should be 3`);
+  assert.equal(tabs, 10);
 });
 
-// ---- the formal constraint on emsn (a rendered number must be one the executor recognises) ----
+// ---- the formal constraint on emsn (a rendered number must be one counted as shown) ----
 
 test("an emsn that is not pure digits counts as no number", () => {
   // The pdl takes an optional integer emsn, and measured over the corpus all 48402 are pure digits.
   // Letting "a3" through renders `a3 SPAN "x"` — the model sees it and will use it, while collectEmsn
-  // scrapes the line start with /^\t*(\d+) / and never collects it, so the executor's gate refuses it.
-  // Visible but unusable is the hardest kind of failure to diagnose.
+  // never counts it, so the browser tools refuse it as never shown. Visible but unusable is the hardest
+  // kind of failure to diagnose.
   const out = renderAnnotatedContent(
     node(undefined, [
       node({ emsn: "a3", node_name: "SPAN", text_runs: [text("alpha")] }),
@@ -599,7 +600,7 @@ test("an emsn that is not pure digits counts as no number", () => {
 });
 
 test("collectEmsn matches the line-start numbers in the rendered output exactly", () => {
-  // This holds "the set of numbers the model sees" and "the set the executor allows" to be one set.
+  // This holds "the set of numbers the model sees" and "the set the browser tools allow" to be one set.
   const tree = node(undefined, [
     node({ emsn: "7", node_name: "INPUT", label: "Origin" }, [
       node({ emsn: "8", node_name: "SPAN", text_runs: [text("Shenzhen")] }),
@@ -613,16 +614,16 @@ test("collectEmsn matches the line-start numbers in the rendered output exactly"
       .map((l) => /^\t*(\d+) /.exec(l)?.[1])
       .filter((x): x is string => !!x),
   );
-  assert.deepEqual([...collectEmsn(tree)].sort(), [...fromLines].sort());
-  assert.deepEqual([...collectEmsn(tree)].sort(), ["7", "8", "9"]);
+  assert.deepEqual([...collectEmsn(tree)!].sort(), [...fromLines].sort());
+  assert.deepEqual([...collectEmsn(tree)!].sort(), ["7", "8", "9"]);
 });
 
-test("when the content will not parse, collectEmsn returns the empty set — opening the gate rather than locking it", () => {
+test("when the content will not parse, collectEmsn gives no set, so nothing is checked against it", () => {
   // The renderer returns the content unchanged on a parse failure (deliberately). Scraping raw JSON with
   // a regex is dangerous: a line that happens to start with "123 " gives a wrong little set, and every
   // real number is then refused.
   const broken = '{"children":[{"emsn":"7"\n123 this line would be caught by the line-start regex\n';
-  assert.equal(collectEmsn(broken).size, 0);
+  assert.equal(collectEmsn(broken), undefined);
   // The renderer still hands the content over, so the model can at least see something.
   assert.equal(renderAnnotatedContent(broken), broken);
 });
@@ -655,6 +656,76 @@ test("with no checked key, nothing is written — that is 'no checked state', no
   assert.equal(without, "1 INPUT:radio", "writing unchecked out of nowhere invents a state the page never declared");
 });
 
+test("selected and current are said, and keep their words out of a sentence", () => {
+  const out = renderAnnotatedContent(
+    node(undefined, [
+      node({ emsn: "1", node_name: "DIV", selected: true, text_runs: [text("10")] }),
+      node({ emsn: "2", node_name: "DIV", current: "date", text_runs: [text("19")] }),
+      node({ emsn: "3", node_name: "A", current: true, text_runs: [text("Home")] }),
+      node({ node_name: "SPAN", selected: true, text_runs: [text("Tab A")] }),
+      node({ emsn: "4", node_name: "DIV", current: "false", selected: false, text_runs: [text("20")] }),
+      node({ emsn: "5", node_name: "A", current: "Step 2]", text_runs: [text("Next")] }),
+    ]),
+  );
+  assert.equal(
+    out,
+    '1 DIV "10" selected\n2 DIV "19" current date\n3 A "Home" current\n· "Tab A" selected\n4 DIV "20"\n5 A "Next" current',
+    "a value other than a word is not page text to print",
+  );
+});
+
+test("a table cell marked selected leaves the row's one-line form, so the mark is not lost", () => {
+  const cell = (x: number, s: string, extra = {}) => node({ node_name: "TD", bbox: [x, 0, 40, 20], text_runs: [{ text: s, bbox: [x, 0, 10, 20] }], ...extra });
+  const out = renderAnnotatedContent(node(undefined, [node(undefined, [cell(0, "1"), cell(50, "2", { selected: true })])]));
+  assert.match(out, /"2" selected/);
+  const today = renderAnnotatedContent(node(undefined, [node(undefined, [cell(0, "18"), cell(50, "19", { current: "date" })])]));
+  assert.match(today, /"19" current date/);
+});
+
+test("a link marked current stays in its sentence: breadcrumbs and \"you are here\" links are on every page", () => {
+  const run = (s: string, x: number) => ({ text: s, bbox: [x, 0, s.length * 8, 16] });
+  const out = renderAnnotatedContent(
+    node({ node_name: "P" }, [
+      node({ node_name: "SPAN", text_runs: [run("See page", 0)] }),
+      node({ node_name: "A", href: "/p2", emsn: "7", current: "page", text_runs: [run("2", 70)] }),
+      node({ node_name: "SPAN", text_runs: [run("of the results.", 82)] }),
+    ]),
+  );
+  assert.equal(out, '· "See page [2](#7) of the results."');
+  const crumbs = renderAnnotatedContent(
+    node({ node_name: "NAV" }, [
+      node({ node_name: "SPAN", text_runs: [run("Home >", 0)] }),
+      node({ node_name: "SPAN", current: "page", text_runs: [run("Docs", 52)] }),
+    ]),
+  );
+  assert.equal(crumbs, '· "Home > Docs"');
+});
+
+test("an open picker follows the page, its items a Tab in, and its numbers count as shown; a read leaves it out", () => {
+  const raw = node(undefined, [node({ emsn: "0", node_name: "INPUT", type: "date", value: "2026-12-10" })]);
+  Object.assign(raw, { picker: { opener_emsn: 0, bbox: [100, -181, 218, 281], children: [
+    node({ emsn: "14", node_name: "BUTTON", text_runs: [text("December 2026")] }),
+    node({ node_name: "BUTTON", label: "Show previous month", disabled: true }),
+  ] } });
+  assert.equal(
+    renderAnnotatedContent(raw),
+    '0 INPUT:date ="2026-12-10"\npicker opened by 0:\n\t14 BUTTON "December 2026"\n\t· BUTTON [Show previous month] disabled',
+  );
+  assert.deepEqual([...collectEmsn(raw)!].sort(), ["0", "14"]);
+  assert.doesNotMatch(renderAnnotatedContent(raw, { numbers: false }), /picker|December/);
+});
+
+test("a picker without an opener, with nothing read, or malformed: the line says what is there, nothing breaks", () => {
+  const page = () => node(undefined, [node({ emsn: "1", node_name: "BUTTON", text_runs: [text("Go")] })]);
+  const withPicker = (picker: unknown) => renderAnnotatedContent(Object.assign(page(), { picker }));
+  assert.equal(withPicker({ children: [node({ emsn: "2", node_name: "LI", text_runs: [text("a")] })] }), '1 BUTTON "Go"\npicker:\n\t2 LI "a"');
+  assert.equal(withPicker({ opener_emsn: 1, children: [] }), '1 BUTTON "Go"\npicker opened by 1:');
+  for (const bad of [null, "x", [1], { opener_emsn: "a1", children: "no" }]) {
+    assert.doesNotThrow(() => withPicker(bad));
+    assert.doesNotMatch(withPicker(bad), /\t/);
+  }
+});
+
 test("value and placeholder look different — treating grey text as entered content is unrecoverable", () => {
   const filled = renderAnnotatedContent(
     node(undefined, [node({ emsn: "1", node_name: "INPUT", type: "text", value: "Shanghai" })]),
@@ -680,6 +751,50 @@ test("a disabled control has no number, but its value must still be carried out"
     node(undefined, [node({ node_name: "INPUT", type: "text", value: "Shanghai", disabled: true })]),
   );
   assert.equal(out, '· INPUT:text ="Shanghai" disabled');
+});
+
+test("a disabled control is one line: what it is, the words inside it, its state", () => {
+  const off = (tag: string, extra: Record<string, unknown>, children: unknown[] = []) => ({ node_name: tag, disabled: true, ...extra, children });
+  const span = (text: string, extra: Record<string, unknown> = {}) => ({ node_name: "SPAN", text_runs: [{ text }], ...extra });
+  const show = (n: unknown, numbers = true) => renderAnnotatedContent({ children: [n] }, { numbers });
+  const toggle = off("CR-TOGGLE", { role: "switch", label: "Let agents connect", checked: true });
+  assert.equal(show(toggle), "· CR-TOGGLE:switch [Let agents connect] checked disabled");
+  assert.equal(show(off("CR-BUTTON", { role: "button" }, [span("Import")])), '· CR-BUTTON:button "Import" disabled');
+  // A tag that says what it is needs no role.
+  assert.equal(show(off("BUTTON", { role: "button" }, [span("Log in")])), '· BUTTON "Log in" disabled');
+  assert.equal(show(off("INPUT", { role: "checkbox", type: "checkbox", checked: false })), "· INPUT:checkbox unchecked disabled");
+  // Inside it: a control keeps its own line, its words said once; so does what has a number.
+  assert.equal(
+    show(off("LABEL", { checked: true }, [span("Agree"), off("BUTTON", {}, [span("Terms")]), span("Help", { emsn: "4" })])),
+    '· LABEL "Agree" checked disabled\n\t· BUTTON "Terms" disabled\n\t4 SPAN "Help"',
+  );
+  // With a number around it: not in that element's words.
+  assert.equal(show({ node_name: "DIV", emsn: "1", children: [span("Card"), off("CR-BUTTON", { role: "button" }, [span("Connect")])] }),
+    '1 DIV "Card"\n\t· CR-BUTTON:button "Connect" disabled');
+});
+
+test("what has a checked state says its role when its tag does not", () => {
+  const show = (extra: Record<string, unknown>) => renderAnnotatedContent({ children: [{ emsn: "1", ...extra }] });
+  assert.equal(show({ node_name: "DIV", role: "switch", checked: true }), "1 DIV:switch checked");
+  assert.equal(show({ node_name: "DIV", role: "switch", checked: false }), "1 DIV:switch unchecked");
+  assert.equal(show({ node_name: "SPAN", role: "checkbox", label: "Agree", checked: true }), "1 SPAN:checkbox [Agree] checked");
+  assert.equal(show({ node_name: "SPAN", role: "checkbox", checked: false }), "1 SPAN:checkbox unchecked");
+  assert.equal(show({ node_name: "BUTTON", role: "switch", checked: true }), "1 BUTTON:switch checked");
+  assert.equal(show({ node_name: "BUTTON", role: "switch", checked: false, disabled: true, emsn: undefined }), "· BUTTON:switch unchecked disabled");
+  // Inside a numbered element, with no number of its own.
+  assert.equal(
+    show({ node_name: "LI", text_runs: [{ text: "Wi-Fi" }], children: [{ node_name: "DIV", role: "switch", checked: true }] }),
+    '1 LI "Wi-Fi"\n\t· DIV:switch checked',
+  );
+  // A switch the page does not say is on or off (TDesign).
+  assert.equal(show({ node_name: "BUTTON", role: "switch" }), "1 BUTTON:switch");
+  assert.equal(show({ node_name: "DIV", role: "checkbox", label: "Agree" }), "1 DIV:checkbox [Agree]");
+  // The tag says it, there is no role, or there is no checked state.
+  assert.equal(show({ node_name: "DIV", role: "treeitem", text_runs: [{ text: "Root" }] }), '1 DIV "Root"');
+  assert.equal(show({ node_name: "INPUT", type: "checkbox", role: "checkbox", checked: true }), "1 INPUT:checkbox checked");
+  assert.equal(show({ node_name: "BUTTON", role: "button", checked: true }), "1 BUTTON checked");
+  assert.equal(show({ node_name: "LABEL", checked: true }), "1 LABEL checked");
+  assert.equal(show({ node_name: "DIV", role: "button", text_runs: [{ text: "Go" }] }), '1 DIV "Go"');
 });
 
 test("an editable area's lines and styled parts stay on its one line, written as browser_input_text copies them", () => {
@@ -814,11 +929,24 @@ test("actions: every listed one but click is told, whoever handles it", () => {
   assert.equal(out, '5 DIV "Cell" also dblclick, right_click, wheel\n6 DIV "Item"');
 });
 
+test("a slider's range follows its value", () => {
+  const out = renderAnnotatedContent(
+    node(undefined, [node({ emsn: "7", node_name: "SPAN", label: "Volume", value: "30", range: [0, 100], actions: { key: 7 } })]),
+  );
+  assert.equal(out, '7 SPAN [Volume] ="30" range 0 to 100 also key');
+});
+
 test("a long option list is cut, saying how many more there are", () => {
   const options = Array.from({ length: 35 }, (_, i) => `C${i}`);
   const out = renderAnnotatedContent(node(undefined, [node({ emsn: "1", node_name: "SELECT", options })]));
   assert.match(out, /"C29" and 5 more$/);
   assert.doesNotMatch(out, /"C30"/);
+});
+
+test("a text field's suggestions are all listed", () => {
+  const options = Array.from({ length: 35 }, (_, i) => `C${i}`);
+  const out = renderAnnotatedContent(node(undefined, [node({ emsn: "1", node_name: "INPUT", options })]));
+  assert.match(out, /"C33" "C34"$/);
 });
 
 // Every scroller is numbered, including an app's main pane, which holds nearly the whole
@@ -901,7 +1029,7 @@ test("long read: elements off the image are marked, and the position line counts
     renderAnnotatedContent(tree),
     '1 A "top"\n2 A "edge" partly offscreen\n3 A "far" offscreen',
   );
-  assert.match(renderPagePosition(tree), /long read.*2 of its 3 numbered elements are off the image/);
+  assert.match(renderPagePosition(tree), /Long read: 2 of 3 numbered elements are offscreen/);
 });
 
 test("an ordinary snapshot says nothing about a long read", () => {
@@ -911,7 +1039,7 @@ test("an ordinary snapshot says nothing about a long read", () => {
     content_bbox: [0, 0, 1000, 800],
     children: [],
   });
-  assert.doesNotMatch(pos, /long read/);
+  assert.doesNotMatch(pos, /Long read/);
 });
 
 test("page position: an older kernel without the fields yields nothing", () => {
@@ -953,7 +1081,7 @@ test("integer emsn, 0 included, renders and is collected", () => {
     node({ emsn: 7, node_name: "BUTTON", text_runs: [text("go")] }),
   ]);
   assert.equal(renderAnnotatedContent(tree), '0 A "first"\n7 BUTTON "go"');
-  assert.deepEqual([...collectEmsn(tree)].sort(), ["0", "7"]);
+  assert.deepEqual([...collectEmsn(tree)!].sort(), ["0", "7"]);
 });
 
 // An address sits on the entries inside a link, once per link.
@@ -1026,6 +1154,39 @@ test("bare words on one line: the line is offscreen when all are, partly when so
   assert.equal(out, '· "gone away" offscreen\n· "half seen" partly offscreen');
 });
 
+test("words under a pinned cover: the line is covered when all are, partly covered when some are; reading leaves it out", () => {
+  const run = (s: string, x: number, y: number, covered = false) =>
+    ({ text: s, bbox: [x, y, s.length * 8, 20], ...(covered ? { visibility: "covered" } : {}) });
+  const tree = node(undefined, [
+    // A line cut by a dialog's edge: one word in two runs, still one word.
+    node({ node_name: "P", bbox: [0, 0, 300, 20], text_runs: [run("Browse", 0, 0), run("rDo MCP", 48, 0, true)] }),
+    node({ node_name: "P", bbox: [0, 40, 300, 20], text_runs: [run("under the bar", 0, 40, true)] }),
+    node({ emsn: 1, node_name: "DIV", bbox: [0, 80, 300, 20] }, [
+      node({ node_name: "SPAN", bbox: [0, 80, 300, 20], text_runs: [run("folded in", 0, 80, true)] }),
+    ]),
+    node({ node_name: "SPAN", label: "tip", bbox: [0, 120, 300, 20], text_runs: [run("named", 0, 120, true)] }),
+  ]);
+  assert.equal(
+    renderAnnotatedContent(tree),
+    '· "BrowserDo MCP" partly covered\n· "under the bar" covered\n1 DIV "folded in" covered\n· [tip] "named" covered',
+  );
+  assert.equal(renderAnnotatedContent(tree, { numbers: false }), '"BrowserDo MCP"\n"under the bar"\nDIV "folded in"\n[tip] "named"');
+});
+
+test("a line split where a cover starts reads as one text, though the browser leaves a gap between the boxes", () => {
+  const p = (runs: unknown[], y: number) => node({ node_name: "P", bbox: [0, y, 400, 20], text_runs: runs });
+  const out = renderAnnotatedContent(
+    node(undefined, [
+      p([{ text: "Browse", bbox: [0, 0, 49, 20] }, { text: "rDo MCP", bbox: [55, 0, 69, 20], visibility: "covered" }], 0),
+      p([{ text: "设计", bbox: [0, 40, 32, 20] }, { text: "的，", bbox: [47, 40, 31, 20], visibility: "covered" }], 40),
+      // A column apart, as a label and its value pushed to the two ends of a row.
+      p([{ text: "Price", bbox: [0, 80, 40, 20] }, { text: "$5", bbox: [300, 80, 16, 20], visibility: "covered" }], 80),
+    ]),
+    { numbers: false },
+  );
+  assert.equal(out, '"BrowserDo MCP"\n"设计的，"\n"Price $5"');
+});
+
 test("reading: no offscreen marks, and a numbered element's per-character children read as one word", () => {
   const ch = (c: string, x: number) =>
     node({ node_name: "SPAN", bbox: [x, 0, 10, 20], shown: "no", text_runs: [{ text: c, bbox: [x, 0, 10, 20] }] });
@@ -1046,7 +1207,7 @@ test("footnoteList leaves out numbers that name no address", () => {
 test("an empty tree renders nothing, collects nothing, adds no footnote block and no position", () => {
   assert.equal(renderAnnotatedContent({}), "");
   assert.equal(renderAnnotatedContent({ children: [] }, { links: true }), "");
-  assert.equal(collectEmsn({}).size, 0);
+  assert.equal(collectEmsn({})?.size, 0);
   assert.equal(renderPagePosition("{not valid JSON"), "");
   assert.equal(renderPagePosition({}), "");
 });
@@ -1081,7 +1242,7 @@ test("nested frames: a frame's content is indented under it, and an unread frame
     renderAnnotatedContent(tree),
     '1 IFRAME scrollable: 600px more below\n\t2 A "in frame"\n\t3 IFRAME\n\t\t4 A "deeper"\n\t5 IFRAME not loaded yet',
   );
-  assert.deepEqual([...collectEmsn(tree)].sort(), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual([...collectEmsn(tree)!].sort(), ["1", "2", "3", "4", "5"]);
 });
 
 // A pane scrolled by a fraction of a pixel (common at 150% zoom) is not "0px above".
@@ -1106,7 +1267,7 @@ test("page position: the last screen reads N of N and says it is the bottom; fra
     page: { height: 5000 },
     children: [],
   });
-  assert.match(pos, /5000px tall and this screen shows 4200-5000 of it \(screen 7 of 7, one screen = 800px\); this is the bottom\./);
+  assert.match(pos, /5000px tall and this screen shows 4200-5000 \(screen 7 of 7\); this is the bottom\./);
 });
 
 test("page position: a chain link missing its figures is at its end; one without a number is an unnumbered pane", () => {
@@ -1161,10 +1322,10 @@ test("a link in a sentence stays in its place, numbered as Markdown writes a lin
     renderAnnotatedContent(sentence(), { numbers: false, links: true }),
     '"前两天我写过一篇文章[^1]可见一斑"\n\n[^1]: https://a.example/',
   );
-  assert.deepEqual([...collectEmsn(sentence(29))].sort(), ["29", "30"]);
+  assert.deepEqual([...collectEmsn(sentence(29))!].sort(), ["29", "30"]);
   // Read without numbers, a line's leading digits are the page's, not a number to act on.
   const year = node(undefined, [node({ node_name: "P", text_runs: [text("2026 was a year")] })]);
-  assert.equal(renderWithLinks(year, { numbers: false }).numbers.size, 0);
+  assert.equal(renderWithLinks(year, { numbers: false }).numbers?.size, 0);
 });
 
 test("a sentence wrapped over two lines is one line, with a link broken across the wrap", () => {
@@ -1230,5 +1391,104 @@ test("page text that reads like a link or an address is escaped, and passes no n
     node({ emsn: 2, node_name: "BUTTON", label: "x](#9)", text_runs: [text("Go")] }),
   ]);
   assert.equal(renderAnnotatedContent(tree), '1 P "见[附录]\\(#12)，又见]\\\\(#3)，注[\\^4]"\n2 BUTTON [x]\\(#9)] "Go"');
-  assert.deepEqual([...collectEmsn(tree)].sort(), ["1", "2"]);
+  assert.deepEqual([...collectEmsn(tree)!].sort(), ["1", "2"]);
+});
+
+test("a PDF page keeps its runs in the order given: one column, then the next", () => {
+  // The browser gives a PDF page's lines in the document's reading order. Sorting by row put a
+  // two-column page's left and right lines side by side (IRS Pub 15, page 2).
+  const run = (s: string, x: number, y: number) => ({ text: s, bbox: [x, y, 300, 14] });
+  const runs = [run("Left one", 100, 100), run("left two.", 100, 120), run("Right one", 500, 100), run("right two.", 500, 120)];
+  assert.equal(
+    renderAnnotatedContent(node(undefined, [node({ node_name: "PDF-PAGE", label: "Page 2 of 59", text_runs: runs })])),
+    '· [Page 2 of 59]\n· "Left one left two."\n· "Right one right two."',
+  );
+  // So do the words after a link, which flow on from the sentence it sits in.
+  const page = node({ node_name: "PDF-PAGE", label: "Page 2 of 59", text_runs: [run("See", 100, 100)] }, [
+    node({ node_name: "PDF-LINK", emsn: 5, text_runs: [{ text: "section 7", bbox: [130, 100, 60, 14] }] }),
+    node({ node_name: "#text", text_runs: [{ text: " for more.", bbox: [190, 100, 100, 14] }, run("Left end.", 100, 120), run("Right top", 500, 100)] }),
+  ]);
+  assert.equal(
+    renderAnnotatedContent(node(undefined, [page])),
+    '· [Page 2 of 59]\n· "See [section 7](#5) for more. Left end. Right top"',
+  );
+  // Elsewhere runs still go by where they stand.
+  assert.equal(
+    renderAnnotatedContent(node(undefined, [node({ node_name: "DIV", label: "Box", text_runs: runs })])),
+    '· [Box] "Left one Right one left two. right two."',
+  );
+});
+
+test("keyboard focus: each of the browser's answers reads as one line; an older browser says nothing", () => {
+  const f = (focus: unknown) => renderFocus({ focus, children: [] });
+  assert.equal(f({ on_emsn: 12 }), "12");
+  assert.equal(
+    f({ on_emsn: 12, active: { on_emsn: 15 } }),
+    "12; the highlighted item, which arrow keys move and Enter picks: 15",
+  );
+  assert.equal(
+    f({ node_name: "A", role: "link", text: "Parsoid", bbox: [10.4, 2000, 50, 20] }),
+    'an element with no number: A (link) "Parsoid" at 10,2000',
+  );
+  assert.match(f(null), /^none: keys go to the page/);
+  assert.match(f("page_not_focused"), /keys would be dropped/);
+  assert.match(f("frame_unread"), /frame/);
+  assert.equal(renderFocus({ children: [] }), "");
+});
+
+// The browser's own tree for a small table: rows have no name, an empty cell is left out, and a
+// cell holding only a link comes as that link.
+test("a table reads a row per line, cells split by | in their columns, an empty one kept as a gap", () => {
+  const cell = (tag: string, x: number, y: number, w: number, t?: string, kids?: unknown[]) =>
+    ({ node_name: tag, bbox: [x, y, w, 27], ...(t ? { text_runs: [{ text: t, bbox: [x + 2, y + 6, 30, 18] }] } : {}), ...(kids ? { children: kids } : {}) });
+  const row = (y: number, cells: unknown[]) => ({ bbox: [11, y, 148, 27], children: cells });
+  const table = {
+    children: [{
+      bbox: [11, 11, 148, 114],
+      children: [
+        row(11, [cell("TH", 11, 11, 72, "Item"), cell("TH", 85, 11, 36, "Price"), cell("TH", 123, 11, 36, "Stock")]),
+        row(40, [cell("TD", 11, 40, 72, "Big apple"), cell("TD", 123, 40, 36, "30")]),
+        row(69, [
+          { emsn: 0, node_name: "A", bbox: [13, 75, 16, 18], text_runs: [{ text: "Pear", bbox: [13, 75, 16, 18] }] },
+          cell("TD", 85, 69, 36, "8"),
+          cell("TD", 123, 69, 36, undefined, [{ node_name: "B", bbox: [125, 75, 8, 18], text_runs: [{ text: "0", bbox: [125, 75, 8, 18] }] }]),
+        ]),
+        row(98, [cell("TD", 11, 98, 148, "Total over all three columns"), cell("TD", 159, 98, 0)]),
+      ],
+    }],
+  };
+  assert.equal(
+    renderAnnotatedContent(table),
+    ['· "Item | Price | Stock"', '· "Big apple |  | 30"', '· "[Pear](#0) | 8 | 0"', '· "Total over all three columns"'].join("\n"),
+  );
+  assert.ok(renderWithLinks(table).numbers!.has("0"), "the link's number counts as shown");
+  // A header that sorts the table is numbered; a cell may come as the span inside it, right-aligned.
+  const sorted = {
+    children: [{
+      children: [
+        row(11, [{ ...cell("TH", 11, 11, 72, "Item"), emsn: 4 }, cell("TH", 85, 11, 74, "Change")]),
+        row(40, [cell("TD", 11, 40, 72, "Pear"), { node_name: "SPAN", bbox: [130, 46, 29, 18], text_runs: [{ text: "+1%", bbox: [130, 46, 29, 18] }] }]),
+        row(69, [cell("TD", 11, 69, 72, "Fig"), { node_name: "SPAN", bbox: [122, 75, 37, 18], text_runs: [{ text: "-12%", bbox: [122, 75, 37, 18] }] }]),
+      ],
+    }],
+  };
+  assert.equal(renderAnnotatedContent(sorted), ['· "[Item](#4) | Change"', '· "Pear | +1%"', '· "Fig | -12%"'].join("\n"));
+  // A row the page numbers (it shows a card on hover) keeps its number and its own words, a rank.
+  const ranked = {
+    children: [{
+      children: [
+        { emsn: 7, node_name: "TR", certainty: "hover", bbox: [0, 11, 160, 27], text_runs: [{ text: "10", bbox: [0, 17, 9, 18] }],
+          children: [cell("TD", 11, 11, 72, "Mexico"), cell("TD", 85, 11, 74, "128")] },
+        row(40, [cell("TD", 11, 40, 72, "Peru"), cell("TD", 85, 40, 74, "33")]),
+      ],
+    }],
+  };
+  assert.equal(renderAnnotatedContent(ranked), ['7 TR "10 | Mexico | 128" hover-only', '· " | Peru | 33"'].join("\n"));
+  // A row off the screen says so; a row of empty cells says nothing.
+  const off = (y: number, shown: string) => row(y, [{ ...cell("TD", 11, y, 72, "Kiwi"), shown }, { ...cell("TD", 85, y, 74, "5"), shown }]);
+  const scrolled = { children: [{ children: [off(11, "no"), off(40, "partial"), row(69, [cell("TD", 11, 69, 72), cell("TD", 85, 69, 74)])] }] };
+  assert.equal(renderAnnotatedContent(scrolled), ['· "Kiwi | 5" offscreen', '· "Kiwi | 5" partly offscreen'].join("\n"));
+  // A row with a field in it is left as it was.
+  const form = { children: [{ children: [row(11, [cell("TD", 11, 11, 72, "Name"), { emsn: 3, node_name: "INPUT", type: "text", bbox: [85, 11, 60, 27] }])] }] };
+  assert.match(renderAnnotatedContent(form), /^3 INPUT:text/m);
 });

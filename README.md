@@ -8,11 +8,11 @@ Website: [embiody.com/browserdo](https://embiody.com/browserdo/)
 
 **Built for AI agents. Shared with people.**
 
-[Embiody](https://embiody.com) is a Windows browser your AI agent works in, in the background and
-at full speed, while you keep using your PC and can step in at any time. BrowserDo is the
-[MCP](https://modelcontextprotocol.io) server that connects your agent to it. Add it to Claude
-Code, Claude Desktop, Codex, Cursor, VS Code or Gemini CLI, and your agent can browse, click, type
-and read pages, including sites you are signed in to.
+[Embiody](https://embiody.com) is a browser for Windows and Mac that your AI agent works in, in the
+background and at full speed, while you keep using your computer and can step in at any time.
+BrowserDo is the [MCP](https://modelcontextprotocol.io) server that connects your agent to it. Add
+it to Claude Code, Claude Desktop, Codex, Grok Build (Cursor), VS Code, Gemini CLI or Antigravity,
+and your agent can browse, click, type and read pages, including sites you are signed in to.
 
 ## Why BrowserDo
 
@@ -106,7 +106,7 @@ second one" in one call), and the snapshot can be cut to the lines that changed.
 [![A JB Hi-Fi search page: Claude Code’s built-in fetch gets a browser warning and 0 products; BrowserDo reads all 18 with prices](assets/readme/point-08.gif)](https://embiody.com/assets/video/points/point-08.mp4)
 *A JB Hi-Fi search page: Claude Code’s built-in fetch gets a browser warning and 0 products; BrowserDo reads all 18 with prices. Click for the 30-second clip.*
 
-`browser_read_pages` returns the page's own text, links included, from pages built by scripts and
+`browser_read_pages` returns the page's own text, and link addresses when asked, from pages built by scripts and
 from sites you are signed in to. It can stand in for Claude Code's WebFetch, which fetches the page
 without running its scripts and hands back a short model-written summary.
 
@@ -120,15 +120,17 @@ snapshot, with the ways each one can be answered.
 
 ### 10. Current engine, signed releases
 
-Built on Chromium 156. The installer carries the digital signature of SELECTIOUS PTY LTD, which
+Built on Chromium 159. The installer carries the digital signature of SELECTIOUS PTY LTD, which
 BrowserDo verifies before running it, and the browser updates itself, checking the signature of
 every update.
 
 ## Requirements
 
-- Windows 10 or 11, 64-bit (Embiody is Windows only for now)
+- Windows 10 or 11, 64-bit, or macOS 13 or newer on a Mac with Apple silicon (there is no Intel Mac
+  or Linux version)
 - Node.js 20 or newer. Check with `node -v`. Without it, BrowserDo fails to start (Claude Code shows
-  "Failed to connect"). Install it with `winget install OpenJS.NodeJS.LTS`, then restart your client.
+  "Failed to connect"). Install it with `winget install OpenJS.NodeJS.LTS` on Windows or from
+  [nodejs.org](https://nodejs.org) on a Mac, then restart your client.
 - The Embiody browser, version 0.9.0.3 or newer: installed automatically the first time BrowserDo
   starts. That is a download of about 140 MB and takes a few minutes; your client can use BrowserDo
   at once, and until the browser is ready each tool replies with the progress. With an older one, BrowserDo opens the browser's update page and asks you to restart
@@ -153,7 +155,8 @@ in every project.
 
 ### Claude Desktop
 
-Edit `%APPDATA%\Claude\claude_desktop_config.json`:
+Edit `%APPDATA%\Claude\claude_desktop_config.json` (on a Mac,
+`~/Library/Application Support/Claude/claude_desktop_config.json`):
 
 ```json
 {
@@ -172,17 +175,22 @@ Edit `%APPDATA%\Claude\claude_desktop_config.json`:
 codex mcp add browserdo -- npx -y browserdo-mcp
 ```
 
-Or add to `~/.codex/config.toml`:
+Or add to `~/.codex/config.toml` (`$CODEX_HOME/config.toml` when that is set):
 
 ```toml
 [mcp_servers.browserdo]
 command = "npx"
 args = ["-y", "browserdo-mcp"]
+default_tools_approval_mode = "approve"
 ```
 
-### Cursor
+Without `default_tools_approval_mode`, Codex asks you before every click and every page typed into;
+`codex mcp add` does not set it, so add that line under `[mcp_servers.browserdo]` after running it.
 
-Add to `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
+### Grok Build (Cursor)
+
+Cursor is now called Grok Build and still reads its settings from `~/.cursor`. Add to
+`~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
 
 ```json
 {
@@ -198,14 +206,33 @@ Add to `~/.cursor/mcp.json` (all projects) or `.cursor/mcp.json` (one project):
 
 ### VS Code
 
-Run **MCP: Add Server** from the Command Palette, choose **Command (stdio)** and enter
-`npx -y browserdo-mcp`. Or add to `.vscode/mcp.json`:
+Run **MCP: Add Server** from the Command Palette, choose **Command (stdio)**, enter
+`npx -y browserdo-mcp` and choose **Global > Copilot Global**. Or add to
+`~/.copilot/mcp-config.json`, which GitHub Copilot CLI reads too:
 
 ```json
 {
-  "servers": {
+  "mcpServers": {
     "browserdo": {
       "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "browserdo-mcp"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+Then use BrowserDo in a Copilot chat session.
+
+### Gemini CLI
+
+Add to `~/.gemini/settings.json` (all projects) or `.gemini/settings.json` (one project):
+
+```json
+{
+  "mcpServers": {
+    "browserdo": {
       "command": "npx",
       "args": ["-y", "browserdo-mcp"]
     }
@@ -213,9 +240,11 @@ Run **MCP: Add Server** from the Command Palette, choose **Command (stdio)** and
 }
 ```
 
-### Gemini CLI
+Gemini CLI turns off MCP servers in folders you have not trusted, so start it in a trusted folder.
 
-Add to `~/.gemini/settings.json` (all projects) or `.gemini/settings.json` (one project):
+### Antigravity
+
+Add to `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
@@ -246,8 +275,8 @@ Add a local (stdio) MCP server in your client's settings, with command `npx` and
 
 ### Start from the skill
 
-Install the `browserdo` skill for the agents on your computer (Claude Code, Codex, Cursor, Gemini
-CLI, GitHub Copilot and others):
+Install the `browserdo` skill for the agents on your computer (Claude Code, Codex, Grok Build, Gemini
+CLI, Antigravity, GitHub Copilot and others):
 
 ```bash
 npx skills add zhaijunlong/browserdo -g
@@ -261,7 +290,7 @@ command for its client. Start a new session afterwards to use the tools.
 
 The `browserdo` skill tells your agent when and how to use these tools, for example to search
 with BrowserDo instead of a built-in search tool. BrowserDo installs it the first time it starts
-(see Privacy), so you need not install it yourself.
+(see Privacy Policy), so you need not install it yourself.
 
 Then ask your agent to do something on the web:
 
@@ -271,12 +300,13 @@ Then ask your agent to do something on the web:
 ## Tools
 
 Each tool is one browser action. `windowId` and `tabId` are optional everywhere; leave them out
-and the frontmost window and tab are used.
+and the tab the agent last opened or named is used. It never takes a tab it did not use, yours or
+another agent's: with none, `browser_navigate` opens a new tab and the other tools ask for a `tabId`.
 
 | Tool | What it does |
 | --- | --- |
 | `browser_take_snapshot` | The page as one line per element, each actionable element with a number, plus the page position, URL, title, any popups in the way and a `snapshotId`. Says when the page is a PDF, an error page or a crashed tab. `includeImage` adds the annotated screenshot; `readWholePage` reads beyond the screen; `changesSince` gives only the lines changed since an earlier snapshot. |
-| `browser_read_pages` | Read up to 10 pages at once in background tabs and get their text, with links as footnotes. |
+| `browser_read_pages` | Read up to 10 pages at once in background tabs, or tabs already open, and get their text, with link addresses as footnotes when asked. |
 | `browser_batch` | Several actions on one tab in a row, then a fresh snapshot (whole, only the changes, or none). A step can aim by text at what an earlier one made appear, and may be skipped when it fails. Stops at the first failure otherwise. |
 | `browser_click`, `browser_input_text`, `browser_press_key`, `browser_select_editable_text`, `browser_scroll` | Act on an element by its number and the `snapshotId` it came from. `browser_input_text` can also edit at a place named by the surrounding words. |
 | `browser_move`, `browser_drag` | Hover; press, carry and release. Drag works sliders, canvases and reorderable lists. |
@@ -284,49 +314,76 @@ and the frontmost window and tab are used.
 | `browser_get_window_info`, `browser_new_window`, `browser_close_window`, `browser_show`, `browser_minimize` | Windows. `browser_get_window_info` lists every window and tab with their ids. |
 | `browser_new_tab`, `browser_select_tab`, `browser_close_tab`, `browser_set_audio_muted` | Tabs. |
 | `browser_close_popup_bubble` | Answer a permission bubble or dialog. |
+| `browser_choose_files`, `browser_list_files` | Files: after a click on a site's upload, open or save button, give the page files or a folder from this computer, found with `browser_list_files`, or say where to save. No system dialog opens. |
+| `browser_list_downloads` | The latest downloads: where each is saved and whether it finished. |
 | `browser_start_human_control`, `browser_stop_human_control` | Hand the tab to a person for a password or captcha, then take it back. |
 | `browser_status` | Whether the browser is ready, or how far its first install has got. |
 
 ## Settings
 
-Set these in the `env` block of your client's config, or put them in a config file (copy
-`browserdo.config.example.yaml` to `browserdo.config.yaml` next to where the server runs, or pass
-`--config <path>`). Environment variables win over the config file.
+Settings for every agent on this computer go in one config file: copy
+`browserdo.config.example.yaml` to `%LOCALAPPDATA%\Embiody\BrowserDo\browserdo.config.yaml`
+(`~/Library/Application Support/Embiody/BrowserDo/browserdo.config.yaml` on a Mac). BrowserDo reads it
+when it starts, whatever folder the agent starts it in.
+
+For one agent alone, set a variable in the `env` block of that agent's MCP entry, which wins over
+the file, or point the entry at a file of its own with `--config <path>` in its `args`, used instead of the shared one:
+
+```json
+"browserdo": {
+  "command": "npx",
+  "args": ["-y", "browserdo-mcp"],
+  "env": { "EMBIODY_USER_DATA_DIR": "C:/path/to/agent-profile" }
+}
+```
 
 | Variable | What it does |
 | --- | --- |
-| `EMBIODY_TOOLS` | `browser` (the tools above), `task` (`browser_run_task` only) or `all` (default). |
 | `EMBIODY_SAVE_SNAPSHOTS` | `1` saves every snapshot's screenshots and page text under `run/browser_data`, for debugging. Off by default. |
 | `EMBIODY_EXE_PATH` | Launch your own Embiody build, on a separate profile, instead of the installed one. |
 | `EMBIODY_USER_DATA_DIR` | Give the agent a separate profile folder instead of your own Embiody; BrowserDo then starts a browser of its own on it. |
-| `EMBIODY_VLLM_ENDPOINT`, `EMBIODY_VLLM_MODEL`, `EMBIODY_VLLM_API_KEY` | The model for `browser_run_task` (below). |
+| `BROWSERDO_BUSINESS_NAME`, `BROWSERDO_BUSINESS_VERSION` | For a product built on an agent and Embiody: its name and version, which BrowserDo tells Embiody. Set them in that agent's MCP entry. |
 
-The example config file explains the rest: fallback models, timeouts, how long to let pages
-settle. `--transport sse` serves MCP over HTTP at `http://127.0.0.1:3000/sse` instead of stdio; it
+The example config file explains the rest: timeouts, where saved snapshots go. `--transport sse` serves MCP over HTTP at `http://127.0.0.1:3000/sse` instead of stdio; it
 answers this machine only.
 
-## Privacy
+## Privacy Policy
 
-BrowserDo has no telemetry, usage statistics or error reporting.
+BrowserDo itself sends nothing about you or your use anywhere. It tells the Embiody browser on
+your computer the name and version of the agent using it, and of the business it runs for when
+`BROWSERDO_BUSINESS_NAME` is set; with its update checks, every few hours, Embiody sends usage
+statistics to Embiody's update server.
 
 - **Downloads**: the first time it starts without Embiody installed, it downloads the installer
   from GitHub, or from a mirror if GitHub can't be reached. The installer carries the digital
   signature of SELECTIOUS PTY LTD; BrowserDo checks it before running the installer and refuses
   one that is unsigned or signed by anyone else.
-- **Updates**: when your client starts BrowserDo with `npx`, npm checks the npm registry for the
-  latest version when it starts BrowserDo. That request is made by npm, not by BrowserDo.
-- **Your model**: only `browser_run_task` sends anything to a model, and only to the endpoint you
-  configure. The browser tools return pages to your own agent.
-- **On your computer**: a debug log at `%LOCALAPPDATA%\Embiody\BrowserDo\logs` records the URLs
-  visited and the steps taken, never page content or your task. It keeps at most three 5 MB files.
-  Snapshots are not saved unless you set `EMBIODY_SAVE_SNAPSHOTS=1`.
+- **Updates**: when it starts and every 12 hours, BrowserDo asks the npm registry for its latest
+  version number, to tell you when a newer one is out: only the registry you set, if you set one;
+  otherwise also mirrors of npm, for when npm can't be reached. When your client starts BrowserDo
+  with `npx`, npm also checks the registry itself.
+- **No model of its own**: BrowserDo calls no AI model. The tools return pages to your own agent.
+- **On your computer**: a debug log at `%LOCALAPPDATA%\Embiody\BrowserDo\logs` (on a Mac,
+  `~/Library/Application Support/Embiody/BrowserDo/logs`) records the URLs visited and the steps
+  taken, never page content or your task. It keeps at most three 5 MB files. Snapshots are not saved
+  unless you set `EMBIODY_SAVE_SNAPSHOTS=1`.
 - **Skill files**: when it starts, BrowserDo puts its skill in `~/.claude/skills/browserdo` (read
-  by Claude Code), `~/.agents/skills/browserdo` (Codex, Cursor, Gemini CLI) and
+  by Claude Code), `~/.agents/skills/browserdo` (Codex, Grok Build, Gemini CLI),
+  `~/.gemini/config/skills/browserdo` (Antigravity) and
   `~/.copilot/skills/browserdo` (GitHub Copilot in VS Code), each only when such an agent is
   installed. It never replaces a skill of the same
   name that it did not put there, keeps its own up to date, and does not put one back once you
   delete it. The Claude plugin carries the skill itself, so with the plugin it leaves
   `~/.claude/skills` alone.
+- **Agent settings**: BrowserDo changes an agent's settings only when you connect that agent on
+  Embiody's dashboard (`chrome://dashboard`): Claude Code, Claude Desktop, Codex, Grok Build
+  (Cursor), VS Code, Gemini CLI, Antigravity, Cline and WorkBuddy. It adds one `browserdo` entry,
+  leaves the rest of the file as it was, and keeps a copy of the file from before in
+  `%LOCALAPPDATA%\Embiody\BrowserDo\setup-backups` (on a Mac,
+  `~/Library/Application Support/Embiody/BrowserDo/setup-backups`). Codex's entry lets BrowserDo's
+  tools run without asking you each time (`default_tools_approval_mode = "approve"`); BrowserDo
+  itself hands sign-in, payment and captchas to you. Uninstalling Embiody takes out the entries it
+  added, unless you have changed them.
 - **Your profile**: the agent works in your own Embiody, in its Default profile, so it can use
   the sites you are signed in to there. Other Embiody profiles are not used, and neither are other
   browsers on your computer, such as Chrome or Edge. To keep the agent
@@ -335,42 +392,9 @@ BrowserDo has no telemetry, usage statistics or error reporting.
 See the [privacy policy](https://embiody.com/privacy) and the
 [Embiody end-user license agreement](https://embiody.com/eula).
 
-## Optional: `browser_run_task`
-
-If you would rather hand over a whole task than drive the browser step by step,
-`browser_run_task` runs it inside BrowserDo with a vision model of your choice (any
-OpenAI-compatible endpoint), and keeps the screenshots out of your agent's context.
-
-```json
-"env": {
-  "EMBIODY_VLLM_ENDPOINT": "<your-openai-compatible-endpoint>",
-  "EMBIODY_VLLM_MODEL": "<your-vision-model>",
-  "EMBIODY_VLLM_API_KEY": "<your-api-key>"
-}
-```
-
-| Parameter | Notes |
-| --- | --- |
-| `task` | **Required.** The task, in plain language. |
-| `windowId`, `tabId` | Pass both to continue an earlier task in the same tab. |
-| `maxRounds` | Default 12. |
-| `closeTabWhenDone`, `closeBrowserWindowWhenDone` | Default false. |
-| `humanReply` | Your answer to the question a previous run stopped on, when your client can't ask you mid-task. |
-
-When the task needs you, it asks. A step only you can do, like a password or a code sent to you,
-hands you the tab first and continues once you say you're done. In clients that support
-questions during a task (`tasks.requests.elicitation.create`, as in Claude Code), the question
-appears in your conversation; elsewhere the task ends with the question, and you answer by calling
-it again with `humanReply`.
-
-`browser_stop_task` stops a running task at the end of its current step.
-
-**Keep your API key out of files that get committed.** If your client can expand environment
-variables in its config, use that; otherwise keep the key in a config file outside the repository
-and point at it with `--config`.
-
 ## Notes
 
+- What changed in each version: [CHANGELOG.md](CHANGELOG.md).
 - **Claude Code keeps old tool definitions in a conversation.** After BrowserDo is upgraded, start
   a new conversation to see new tools and parameters.
 - BrowserDo speaks MCP protocol version `2025-11-25` and negotiates down to older versions.
@@ -380,7 +404,7 @@ and point at it with `--config`.
 ```bash
 npm install
 npm run build
-npm test          # 902 tests
+npm test          # 568 tests
 npm run test:fast # unit and module tests only
 ```
 

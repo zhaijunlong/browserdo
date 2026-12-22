@@ -3,16 +3,8 @@ import { describe, it, before } from "node:test";
 // This line must come before every src/ import: it redirects snapshot output to a temp directory, so tests do not dirty the working directory.
 import "../helpers/tmp-snapshot-dir.js";
 import * as A from "../../src/browser-actions.js";
-import {
-  BrowserRuntimeExecutor,
-  EMSN_WIRE_PARAMS,
-} from "../../src/runtime_executor.js";
-import {
-  RUNTIME_ANSWERED_ACTIONS,
-  RuntimeActionNameSchema,
-} from "../../src/runtime_types.js";
 import { ASKS_PERSON } from "../../src/cdp-client.js";
-import { discoverWorkingTarget } from "../../src/embiody-browser.js";
+import { REPLY_FIELDS, TYPE_FIELDS } from "../../src/protocol_fields.js";
 import { FakeCdp } from "../helpers/fake-cdp.js";
 import { happyRoutes, TARGET } from "../helpers/fixtures.js";
 import {
@@ -40,6 +32,65 @@ import {
 
 const pdlPath = findPdl();
 
+/** Every reply field we read, per command. Registered by hand: reading a reply is property access
+ * scattered through the code, inference would miss some, and the one it missed would be precisely
+ * the field that silently turns undefined. */
+const READ_BY_US: Record<string, string[]> = {
+  browserGetWindowInfo: ["windows", "success"],
+  browserNewWindow: ["windowId", "tabId", "success"],
+  browserNavigate: ["windowId", "tabId", "title", "url", "loadStatus", "download", "extraInfo"],
+  browserNewTab: ["windowId", "tabId", "title", "url", "loadStatus", "download"],
+  browserGoBack: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
+  browserGoForward: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
+  browserReload: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
+  browserStopLoading: ["wasLoading", "extraInfo"],
+  browserSetAudioMuted: ["muted", "success", "extraInfo"],
+  browserCloseTab: ["remainingTabsCount", "success", "extraInfo"],
+  browserCloseWindow: ["success", "extraInfo"],
+  browserClick: ["success", "message", "extraInfo"],
+  browserInputText: ["success", "message", "editedText", "extraInfo"],
+  browserPressKey: ["success", "message", "extraInfo"],
+  browserSelectEditableText: ["success", "message", "selectedText", "extraInfo"],
+  browserScroll: ["success", "message", "extraInfo"],
+  browserMove: ["success", "x", "y", "message", "extraInfo"],
+  browserDrag: ["success", "x", "y", "toX", "toY", "message", "extraInfo"],
+  browserClosePopupBubble: ["closed", "types", "appliedAction", "extraInfo"],
+  browserChooseFiles: ["fileCount"],
+  browserListFiles: ["places", "path", "entries", "more", "cursor", "message"],
+  browserListDownloads: ["downloads"],
+  browserStartHumanControl: ["success"],
+  browserStopHumanControl: ["success", "extraInfo"],
+  // Only these two are at the top level; the rest lives in SnapshotWindowResult /
+  // SnapshotTabResult, covered by the nested cases below.
+  browserTakeSnapshot: ["windows", "browserPopups"],
+  browserShow: ["success"],
+  browserSelectTab: ["success", "extraInfo"],
+};
+
+/** As READ_BY_US, for the types nested in replies. */
+const NESTED_READS: Record<string, string[]> = {
+  SnapshotWindowResult: ["windowId", "popups", "tabs"],
+  SnapshotTabResult: [
+    "tabId",
+    "success",
+    "snapshotId",
+    "annotatedImage",
+    "annotatedContent",
+    "popups",
+    "elapsedMs",
+    "message",
+    "url",
+    "pageType",
+    "downloads",
+    "image",
+    "pageAlerts",
+    "pageAlertsDropped",
+  ],
+  PopupInfo: ["type", "message", "title", "mode", "accept", "suggestedName", "pageCanWrite", "dialogType", "defaultPrompt", "availableActions"],
+  DownloadStarted: ["id", "fileName"],
+  DownloadInfo: ["id", "fileName", "path", "state", "receivedBytes", "totalBytes", "startTime"],
+};
+
 describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdlPath ? false : "embiody_protocol.pdl not found (point EMBIODY_PDL_PATH at it)" }, () => {
   let pdl: Pdl;
 
@@ -58,7 +109,7 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
     const c = cdp.asCdp();
 
     await A.browserGetWindowInfo(c);
-    await A.browserNewWindow(c, { url: "https://a.test/", hideWindow: false, incognito: false });
+    await A.browserNewWindow(c, { url: "https://a.test/", hideWindow: false, incognito: false, profile: "Default" });
     await A.browserNavigate(c, { url: "https://a.test/", ...TARGET, waitUntil: "title", timeoutMs: 5000 });
     await A.browserNavigate(c, { url: "https://a.test/", ...TARGET });
     await A.browserAddNewTab(c, { windowId: TARGET.windowId, url: "https://a.test/", foreground: false, waitUntil: "load", timeoutMs: 5000 });
@@ -74,6 +125,7 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
     await A.browserShow(c, { windowId: TARGET.windowId });
     await A.browserShow(c, { windowId: TARGET.windowId, toState: "Maximized" });
     await A.browserClosePopupBubble(c, { action: "dismiss", ...TARGET });
+    await A.browserClosePopupBubble(c, { action: "accept", promptText: "Ann", ...TARGET });
     await A.browserStartHumanControl(c, { ...TARGET, showWindow: true });
     await A.browserStopHumanControl(c, { ...TARGET });
     // click has two branches: emsn and coordinates are mutually exclusive
@@ -84,7 +136,12 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
     await A.browserInputText(c, { text: "hi", emsn: 7, before: "a", occurrence: 2, ...TARGET, snapshotId: "snap-1" });
     await A.browserInputText(c, { text: "hi", emsn: 7, after: "a", ...TARGET, snapshotId: "snap-1" });
     await A.browserInputText(c, { text: "", emsn: 7, replace: "a", ...TARGET, snapshotId: "snap-1" });
-    await A.browserInputText(c, { text: "hi", emsn: 7, at: "end", ...TARGET, snapshotId: "snap-1" });
+    await A.browserInputText(c, { text: "hi", emsn: 7, at: "end", newline: "Shift+Enter", ...TARGET, snapshotId: "snap-1" });
+    await A.browserInputText(c, { text: "<b>hi</b>", emsn: 7, method: "paste", format: "text/html", ...TARGET, snapshotId: "snap-1" });
+    await A.browserChooseFiles(c, { paths: ["a.pdf"], ...TARGET });
+    await A.browserListFiles(c, {});
+    await A.browserListDownloads(c, { limit: 20 });
+    await A.browserListFiles(c, { path: "docs", pattern: "**/*.pdf", types: [".pdf"], sortBy: "name", limit: 10, cursor: "c", showHidden: true });
     await A.browserPressKey(c, { keys: [{ key: "End" }, { key: "ArrowLeft", repeatCount: 2 }], repeatDelayMs: 50, emsn: 7, ...TARGET, snapshotId: "snap-1" });
     // select text: one call per way of saying what to select
     await A.browserSelectEditableText(c, { emsn: 7, select: "hi", occurrence: 2, ...TARGET, snapshotId: "snap-1" });
@@ -186,38 +243,8 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
   });
 
   it("every reply field we read is a return value the pdl declares", () => {
-    // What we read is registered by hand. Deliberately not inferred: reading a reply is property
-    // access scattered through the code, inference would miss some, and the one it missed would be
-    // precisely the field that silently turns undefined.
-    const reads: Record<string, string[]> = {
-      browserGetWindowInfo: ["windows", "success"],
-      browserNewWindow: ["windowId", "tabId", "success"],
-      browserNavigate: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserNewTab: ["windowId", "tabId", "title", "url", "loadStatus"],
-      browserGoBack: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserGoForward: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserReload: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserStopLoading: ["wasLoading", "extraInfo"],
-      browserSetAudioMuted: ["muted", "success", "extraInfo"],
-      browserCloseTab: ["remainingTabsCount", "success", "extraInfo"],
-      browserCloseWindow: ["success", "extraInfo"],
-      browserClick: ["success", "message", "extraInfo"],
-      browserInputText: ["success", "message", "editedText", "extraInfo"],
-      browserPressKey: ["success", "message", "extraInfo"],
-      browserSelectEditableText: ["success", "message", "selectedText", "extraInfo"],
-      browserScroll: ["success", "message", "extraInfo"],
-      browserMove: ["success", "x", "y", "message", "extraInfo"],
-      browserDrag: ["success", "x", "y", "toX", "toY", "message", "extraInfo"],
-      browserClosePopupBubble: ["closed", "types", "appliedAction", "extraInfo"],
-      browserSelectTab: ["extraInfo"],
-      browserStartHumanControl: ["success"],
-      browserStopHumanControl: ["success", "reason", "extraInfo"],
-      // Only these two are at the top level; the rest lives in SnapshotWindowResult /
-      // SnapshotTabResult, covered by the nested cases below.
-      browserTakeSnapshot: ["windows", "browserPopups"],
-    };
     const problems: string[] = [];
-    for (const [cmd, fields] of Object.entries(reads)) {
+    for (const [cmd, fields] of Object.entries(READ_BY_US)) {
       const spec = pdl.commands.get(cmd);
       if (!spec) {
         problems.push(`the pdl has no command ${cmd}`);
@@ -235,74 +262,15 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
     assert.deepEqual(problems, [], problems.join("\n"));
   });
 
-  it("every return field the pdl declares is either read by us or explicitly registered as knowingly ignored", () => {
-    // This covers the old blind spot: the contract tests verified "the fields we read exist" but not
-    // "the protocol added a field and we missed it". The popups added in September 2026 went missing for a round that way.
-    const readByUs: Record<string, string[]> = {
-      browserGetWindowInfo: ["windows", "success"],
-      browserNewWindow: ["windowId", "tabId", "success"],
-      browserNavigate: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserNewTab: ["windowId", "tabId", "title", "url", "loadStatus"],
-      browserGoBack: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserGoForward: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserReload: ["windowId", "tabId", "title", "url", "loadStatus", "extraInfo"],
-      browserStopLoading: ["wasLoading", "extraInfo"],
-      browserSetAudioMuted: ["muted", "success", "extraInfo"],
-      browserCloseTab: ["remainingTabsCount", "success", "extraInfo"],
-      browserCloseWindow: ["success", "extraInfo"],
-      browserClick: ["success", "message", "extraInfo"],
-      browserInputText: ["success", "message", "editedText", "extraInfo"],
-      browserPressKey: ["success", "message", "extraInfo"],
-      browserSelectEditableText: ["success", "message", "selectedText", "extraInfo"],
-      browserScroll: ["success", "message", "extraInfo"],
-      browserMove: ["success", "x", "y", "message", "extraInfo"],
-      browserDrag: ["success", "x", "y", "toX", "toY", "message", "extraInfo"],
-      browserClosePopupBubble: ["closed", "types", "appliedAction", "extraInfo"],
-      browserStartHumanControl: ["success"],
-      browserStopHumanControl: ["success", "reason", "extraInfo"],
-      // Only these two are at the top level; the rest lives in SnapshotWindowResult /
-      // SnapshotTabResult, covered by the nested cases below.
-      browserTakeSnapshot: ["windows", "browserPopups"],
-      browserShow: ["success"],
-      browserSelectTab: ["success", "extraInfo"],
-    };
-    /** Fields we know exist and deliberately do not read, with the reason. */
-    const deliberatelyIgnored: Record<string, string[]> = {
-      browserHide: ["success"],
-      browserIsHidden: ["isHidden"],
-    };
-
-    const problems: string[] = [];
-    for (const [name, spec] of pdl.commands) {
-      // We never call the unimplemented or removed commands, so they need no registration.
-      if (
-        [
-          "freezeRender",
-          "unfreezeRender",
-          "manageCookies",
-          "waitForElement",
-          "provideAuthResponse",
-        ].includes(name)
-      ) {
-        continue;
-      }
-      const known = new Set([
-        ...(readByUs[name] ?? []),
-        ...(deliberatelyIgnored[name] ?? []),
-      ]);
-      if (!known.size) {
-        problems.push(`command ${name} has no registered return fields at all`);
-        continue;
-      }
-      for (const f of names(spec.returns)) {
-        if (!known.has(f)) {
-          problems.push(
-            `${name}.${f} is a return field the pdl declares, but we neither read it nor registered it as knowingly ignored`,
-          );
-        }
-      }
-    }
-    assert.deepEqual(problems, [], problems.join("\n"));
+  it("the reply fields BrowserDo knows (src/protocol_fields.ts) are the pdl's, field for field", () => {
+    // A field outside them in a reply says BrowserDo is behind, so a missing one would say so falsely.
+    const shape = (fields: { name: string; type: string }[]) => Object.fromEntries(fields.map((f) => [f.name, f.type]));
+    const unimplemented = ["freezeRender", "unfreezeRender", "manageCookies", "waitForElement", "provideAuthResponse"];
+    const commands = Object.fromEntries([...pdl.commands].filter(([n]) => !unimplemented.includes(n)).map(([n, c]) => [n, shape(c.returns)]));
+    assert.deepEqual(REPLY_FIELDS, commands);
+    for (const [type, fields] of Object.entries(TYPE_FIELDS)) assert.deepEqual(fields, shape(pdl.types.get(type) ?? []), type);
+    const named = Object.values({ ...REPLY_FIELDS, ...TYPE_FIELDS }).flatMap((f) => Object.values(f)).filter(Boolean);
+    assert.deepEqual([...new Set(named.map((t) => t.replace(/\[\]$/, "")))].filter((t) => !(t in TYPE_FIELDS)), [], "a nested type is not in TYPE_FIELDS");
   });
 
   it("the commands given extra time to ask the person are exactly those whose reply may carry extraInfo", () => {
@@ -311,16 +279,6 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
       .map(([name]) => `Embiody.${name}`)
       .sort();
     assert.deepEqual([...ASKS_PERSON].sort(), asking);
-  });
-
-  it("PopupInfo's fields match the pdl", () => {
-    const declared = pdl.types.get("PopupInfo");
-    assert.ok(declared, "the pdl should hold type PopupInfo");
-    assert.deepEqual(
-      [...names(declared!)].sort(),
-      ["availableActions", "message", "title", "type"],
-      "PopupInfo's fields do not match the pdl (pdl: " + names(declared!).join(", ") + ")",
-    );
   });
 
   it("navigation replies really do carry no success — which is why only loadStatus can be read", () => {
@@ -352,7 +310,7 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
       ],
       WindowInfo: [
         "windowId", "index", "title", "isHidden", "windowState",
-        "hasGhostTab", "tabs",
+        "hasGhostTab", "profile", "incognito", "tabs",
       ],
     };
     for (const [type, fields] of Object.entries(expected)) {
@@ -393,54 +351,6 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
         good,
       );
     }
-  });
-
-  it("every action in the model's action table routes to a command that really exists", async () => {
-    // Actions the runtime answers itself (queryHistoryPage) never reach the browser and are excluded.
-    const actionNames = RuntimeActionNameSchema.options.filter(
-      (a) => !RUNTIME_ANSWERED_ACTIONS.has(a),
-    );
-    const problems: string[] = [];
-    for (const action of actionNames) {
-      const cdp = new FakeCdp(happyRoutes());
-      const executor = new BrowserRuntimeExecutor(cdp.asCdp());
-      // Supply every parameter any action might want; the unused ones are ignored.
-      const params: Record<string, unknown> = {
-        url: "https://a.test/",
-        emsn: 7,
-        // browserDrag refuses without a destination, so the bag carries one.
-        toEmsn: 9,
-        text: "hi",
-        deltaY: 400,
-        muted: true,
-        durationMs: 100,
-      };
-      try {
-        await executor.execute(
-          { function: action, params },
-          TARGET,
-          undefined,
-          // click/inputText must carry the id of this batch of numbers
-          new Map([[TARGET.tabId, "snap-1"]]),
-        );
-      } catch (e) {
-        problems.push(`${action}: ${e instanceof Error ? e.message : String(e)}`);
-        continue;
-      }
-      // browserWait never touches CDP; every other action must land on an Embiody command
-      if (action !== "browserWait" && cdp.calls.length === 0) {
-        problems.push(`${action}: sent no CDP command at all`);
-      }
-    }
-    assert.deepEqual(problems, [], problems.join("\n"));
-  });
-
-  it("discoverWorkingTarget relies only on WindowInfo/TabInfo fields the pdl declares", async () => {
-    const cdp = new FakeCdp(happyRoutes());
-    const target = await discoverWorkingTarget(cdp.asCdp());
-    assert.equal(cdp.lastCall("Embiody.browserGetWindowInfo").method, "Embiody.browserGetWindowInfo");
-    assert.equal(target.windowId, "900");
-    assert.equal(target.tabId, "1001");
   });
 
   // ---- Nested objects: browserTakeSnapshot's trees and browserPressKey's keys[] ----
@@ -505,26 +415,8 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
   });
 
   it("every nested field we read from a snapshot reply is declared in the pdl", () => {
-    // As above, registered by hand. An unregistered field is the one that silently turns undefined.
-    const nestedReads: Record<string, string[]> = {
-      SnapshotWindowResult: ["windowId", "popups", "tabs"],
-      SnapshotTabResult: [
-        "tabId",
-        "success",
-        "snapshotId",
-        "annotatedImage",
-        "annotatedContent",
-        "popups",
-        "elapsedMs",
-        "message",
-        "url",
-        "pageType",
-        "image",
-      ],
-      PopupInfo: ["type", "message", "title", "availableActions"],
-    };
     const problems: string[] = [];
-    for (const [typeName, fields] of Object.entries(nestedReads)) {
+    for (const [typeName, fields] of Object.entries(NESTED_READS)) {
       const t = pdl.types.get(typeName);
       if (!t) {
         problems.push(`the pdl has no type ${typeName}`);
@@ -542,50 +434,46 @@ describe("protocol contract (checked against embiody_protocol.pdl)", { skip: pdl
     assert.deepEqual(problems, [], problems.join("\n"));
   });
 
-  it("every emsn parameter the pdl declares is gated by EMSN_WIRE_PARAMS", () => {
-    // The gate refuses a number we never showed the model. A command (or a parameter such as
-    // toEmsn / onEmsn) that takes a number and is missing there skips the gate entirely, and the
-    // kernel will happily act on an invented number — the failure this whole guard exists for.
-    const missing: string[] = [];
-    for (const [name, spec] of pdl.commands) {
-      for (const param of names(spec.parameters).filter((n) => /^(emsn|[a-z]+Emsn)$/.test(n))) {
-        if (!EMSN_WIRE_PARAMS[name]?.includes(param)) missing.push(`${name}.${param}`);
+  it("we use nothing the pdl marks deprecated (reported, not failed)", async (t) => {
+    // Not failed: the replacement may need a newer browser than people have. Switch once
+    // FULL_EMBIODY_VERSION (src/browser_version.ts) has it; the browser keeps the old one until then.
+    const cdp = await exerciseEveryAction();
+    const found = new Set<string>();
+    const fieldsOf = (type: string) => pdl.types.get(type) ?? [];
+    const deprecatedKeys = (where: string, fields: { name: string; deprecated: boolean }[], keys: string[]) => {
+      for (const f of fields) if (f.deprecated && keys.includes(f.name)) found.add(`${where}.${f.name}`);
+    };
+    for (const call of cdp.calls) {
+      if (!call.method.startsWith("Embiody.")) continue;
+      const name = call.method.slice("Embiody.".length);
+      const spec = pdl.commands.get(name);
+      if (!spec) continue;
+      if (spec.deprecated) found.add(`command ${name}`);
+      deprecatedKeys(name, spec.parameters, call.wireKeys);
+      const params = call.params as { targets?: Array<Record<string, unknown>>; keys?: Array<Record<string, unknown>> };
+      for (const target of name === "browserTakeSnapshot" ? params.targets ?? [] : []) {
+        deprecatedKeys("SnapshotTarget", fieldsOf("SnapshotTarget"), Object.keys(target));
+        for (const tab of (target.tabs ?? []) as Array<Record<string, unknown>>) {
+          deprecatedKeys("SnapshotTabTarget", fieldsOf("SnapshotTabTarget"), Object.keys(tab));
+          for (const corner of ["longTopLeft", "longBottomRight"]) {
+            const point = tab[corner] as Record<string, unknown> | undefined;
+            if (point) deprecatedKeys("SnapshotPoint", fieldsOf("SnapshotPoint"), Object.keys(point));
+          }
+        }
+      }
+      for (const key of name === "browserPressKey" ? params.keys ?? [] : []) {
+        deprecatedKeys("KeyPress", fieldsOf("KeyPress"), Object.keys(key));
       }
     }
-    assert.deepEqual(missing, [], `the pdl takes a number here but the executor's gate does not know it: ${missing.join(", ")}`);
-  });
-
-  it("a field added to SnapshotTabResult that we do not read must be explicitly registered", () => {
-    // This covers the opposite direction: the protocol appends fields to this type (the change notes
-    // say the window level will keep gaining more) and we do not know. The popups added in September 2026 went missing
-    // for a round that way.
-    const readByUs = new Set([
-      "tabId",
-      "success",
-      "snapshotId",
-      "annotatedImage",
-      "annotatedContent",
-      "popups",
-      "elapsedMs",
-      "message",
-      "url",
-      "pageType",
-      "image",
-    ]);
-    /** Known to exist and deliberately not read, with the reason. */
-    const ignored: Record<string, string> = {
-      windowId: "we match the requested targets position by position and use the windowId we sent",
-    };
-    const t = pdl.types.get("SnapshotTabResult");
-    assert.ok(t, "the pdl has no SnapshotTabResult");
-    const unaccounted = names(t!).filter(
-      (f) => !readByUs.has(f) && !(f in ignored),
-    );
-    assert.deepEqual(
-      unaccounted,
-      [],
-      `SnapshotTabResult has fields we never registered: ${unaccounted.join(", ")} — read them, or write down why not`,
-    );
+    for (const [name, fields] of Object.entries(READ_BY_US)) {
+      deprecatedKeys(`${name} reply`, pdl.commands.get(name)?.returns ?? [], fields);
+    }
+    for (const [type, fields] of Object.entries(NESTED_READS)) {
+      if (pdl.deprecatedTypes.has(type)) found.add(`type ${type}`);
+      deprecatedKeys(type, fieldsOf(type), fields);
+    }
+    for (const item of found) t.diagnostic(`deprecated in the pdl and still used: ${item}`);
+    if (found.size) t.todo(`still using ${found.size} deprecated item(s), listed above`);
   });
 
 });

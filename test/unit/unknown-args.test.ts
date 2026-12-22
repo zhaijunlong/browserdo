@@ -16,7 +16,7 @@ type Reply = { content: Array<{ text: string }>; isError?: boolean };
 describe("unknown parameter names", () => {
   async function connect() {
     // {} as CdpClient: a tool that got as far as the browser would fail on it.
-    const server = createMcpServer({ isConnected: false, versionProblem: null } as unknown as CdpClient, "all");
+    const server = createMcpServer({ isConnected: false, versionProblem: null, setClientInfo() {} } as unknown as CdpClient);
     const client = new Client({ name: "t", version: "0" });
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);
@@ -36,10 +36,9 @@ describe("unknown parameter names", () => {
     await client.close();
   });
 
-  it("covers a tool with no parameters and browser_run_task, registered apart", async () => {
+  it("covers a tool with no parameters", async () => {
     const { client, call } = await connect();
-    assert.match((await call("browser_status", { verbose: true })).content[0].text, /"verbose"; browser_status takes no parameters/);
-    assert.match((await call("browser_run_task", { task: "x", taskId: "y" })).content[0].text, /unknown parameter "taskId"; browser_run_task takes task/);
+    assert.match((await call("browser_get_window_info", { verbose: true })).content[0].text, /"verbose"; browser_get_window_info takes no parameters/);
     await client.close();
   });
 

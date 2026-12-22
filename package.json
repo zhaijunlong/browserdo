@@ -1,7 +1,7 @@
 {
   "name": "browserdo-mcp",
-  "version": "0.9.7",
-  "description": "Built for AI agents. Shared with people. The MCP server for Embiody, the Windows browser your AI agent works in while you keep using your PC.",
+  "version": "1.0.0",
+  "description": "Built for AI agents. Shared with people. The MCP server for Embiody, the browser for Windows and Mac your AI agent works in while you keep using your computer.",
   "mcpName": "io.github.zhaijunlong/browserdo",
   "type": "module",
   "license": "Apache-2.0",
@@ -15,19 +15,21 @@
     "url": "https://github.com/zhaijunlong/browserdo/issues"
   },
   "os": [
-    "win32"
+    "win32",
+    "darwin"
   ],
   "engines": {
     "node": ">=20"
   },
   "files": [
+    "bin",
     "dist",
     "claude/plugin/skills",
     "browserdo.config.example.yaml",
     "browserdo.config.example.json"
   ],
   "bin": {
-    "browserdo": "./dist/index.js"
+    "browserdo": "./bin/browserdo.cjs"
   },
   "scripts": {
     "build": "tsc",
@@ -44,12 +46,15 @@
     "test:contract": "npm run test:build && node --test \".test-out/test/contract/**/*.test.js\"",
     "test:fast": "npm run test:build && node --test \".test-out/test/unit/**/*.test.js\" \".test-out/test/module/**/*.test.js\"",
     "test:live": "npm run test:build && node --test \".test-out/test/live/**/*.test.js\"",
-    "build:mcpb": "npm run build && node scripts/build-mcpb.mjs"
+    "build:mcpb": "npm run build && node scripts/build-mcpb.mjs",
+    "build:plugin": "npm run build && node scripts/build-plugin.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
     "express": "^5.1.0",
     "js-yaml": "^5.2.3",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.9.1",
     "ws": "^8.18.0",
     "zod": "^3.25.0"
   },

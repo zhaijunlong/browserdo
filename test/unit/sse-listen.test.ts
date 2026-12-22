@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import type { AddressInfo } from "node:net";
 import net from "node:net";
 import os from "node:os";
+import path from "node:path";
 import { describe, it } from "node:test";
 import http from "node:http";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import type { CdpClient } from "../../src/cdp-client.js";
-import { createSseApp, listenSse } from "../../src/server.js";
+import { createSseApp, listenSse } from "../../src/sse.js";
 
 /**
  * The SSE endpoint has no authentication, so neither another machine on the network nor a web
@@ -27,7 +30,7 @@ function post(port: number, headers: Record<string, string>): Promise<number> {
 
 describe("who may call the SSE server", () => {
   it("refuses a foreign Origin or Host, lets local ones and requests without Origin through", async (t) => {
-    const server = listenSse(createSseApp({} as CdpClient, "browser"), 0);
+    const server = listenSse(createSseApp({ setClientInfo() {} } as unknown as CdpClient), 0);
     await new Promise<void>((resolve) => server.once("listening", () => resolve()));
     t.after(() => server.close());
     const { port } = server.address() as AddressInfo;
@@ -71,4 +74,15 @@ describe("the SSE server's address", () => {
       assert.equal(await connects(lan, port), false, `reachable on ${lan}`);
     }
   });
+});
+
+it("stdio starts without loading express", () => {
+  const script = `await import(${JSON.stringify(new URL("../../src/server.js", import.meta.url).href)});
+    const { createRequire } = await import("node:module");
+    const loaded = Object.keys(createRequire(import.meta.url).cache);
+    console.log(loaded.some((f) => /node_modules.ajv./.test(f)), loaded.some((f) => /node_modules.express./.test(f)));
+    process.exit(0);`;
+  // ajv, which the MCP SDK loads, shows that the list holds what was loaded.
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { cwd: path.dirname(fileURLToPath(import.meta.url)), encoding: "utf8" });
+  assert.equal(out.trim(), "true false");
 });

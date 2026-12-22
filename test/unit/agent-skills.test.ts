@@ -30,6 +30,23 @@ describe("agent skills", () => {
     assert.ok(!existsSync(skillDir(".claude")));
   });
 
+
+  it("puts Antigravity's skill in its own skills folder", async () => {
+    mkdirSync(path.join(home, ".gemini", "antigravity"), { recursive: true });
+    // ~/.gemini alone is not Gemini CLI, which reads ~/.agents/skills.
+    assert.deepEqual((await run()).installed, [path.join(home, ".gemini", "config", "skills", "browserdo")]);
+    writeFileSync(path.join(home, ".gemini", "settings.json"), "{}");
+    assert.deepEqual((await run()).installed, [skillDir(".agents")]);
+  });
+
+  it("puts Claude Code's skill in CLAUDE_CONFIG_DIR, and counts a Codex in CODEX_HOME", async () => {
+    const claude = path.join(home, "cc");
+    const codex = path.join(home, "cx");
+    mkdirSync(claude);
+    mkdirSync(codex);
+    const result = await installAgentSkills({ home, statePath, skill: "v1", dirs: { claudeConfigDir: claude, codexHome: codex } });
+    assert.deepEqual(result.installed, [path.join(claude, "skills", "browserdo"), skillDir(".agents")]);
+  });
   it("updates its own copy when the skill changes, and leaves it alone when not", async () => {
     mkdirSync(path.join(home, ".claude"));
     await run("v1");
@@ -66,6 +83,43 @@ describe("agent skills", () => {
     assert.deepEqual(inPlugin.removed, [skillDir(".claude")]);
     assert.ok(existsSync(skillDir(".agents")));
     assert.deepEqual((await run()).installed, [skillDir(".claude")]);
+  });
+
+  it("leaves a copy a newer BrowserDo wrote, inside the plugin or out, and takes over an older or unmarked one", async () => {
+    mkdirSync(path.join(home, ".claude"));
+    const marker = () => JSON.parse(readFileSync(path.join(skillDir(".claude"), SKILL_MARKER), "utf8"));
+    await installAgentSkills({ home, statePath, skill: "v2", version: "0.10.0" });
+    assert.equal(marker().version, "0.10.0");
+    for (const inPlugin of [false, true]) {
+      const result = await installAgentSkills({ home, statePath, skill: "v1", version: "0.9.8", inPlugin });
+      assert.deepEqual(result.skipped[0], { dir: skillDir(".claude"), reason: "written by a newer BrowserDo" });
+      assert.equal(read(skillDir(".claude")), "v2");
+    }
+    // No version, unreadable, older, or another writer's whatever its version.
+    for (const old of ['{"installedBy":"browserdo-mcp"}', "not json", '{"installedBy":"browserdo-mcp","version":"0.9.7"}', '{"installedBy":"embiody","version":"9.9.9"}']) {
+      writeFileSync(path.join(skillDir(".claude"), SKILL_MARKER), old);
+      const result = await installAgentSkills({ home, statePath, skill: "v3", version: "0.9.8" });
+      assert.deepEqual(result.updated, [skillDir(".claude")], old);
+      assert.equal(marker().version, "0.9.8");
+      writeFileSync(path.join(skillDir(".claude"), "SKILL.md"), "v2");
+    }
+  });
+
+  it("takes over a copy a test build of the same version wrote, 1.0.0-e2e.2 not being newer than 1.0.0", async () => {
+    mkdirSync(path.join(home, ".claude"));
+    await installAgentSkills({ home, statePath, skill: "v1", version: "1.0.0-e2e.2" });
+    const result = await installAgentSkills({ home, statePath, skill: "v2", version: "1.0.0" });
+    assert.deepEqual(result.updated, [skillDir(".claude")]);
+    assert.equal(JSON.parse(readFileSync(path.join(skillDir(".claude"), SKILL_MARKER), "utf8")).version, "1.0.0");
+  });
+
+  it("writes its version into an older marker even when the skill itself is unchanged, without counting an update", async () => {
+    mkdirSync(path.join(home, ".claude"));
+    await installAgentSkills({ home, statePath, skill: "v1", version: "0.9.7" });
+    const result = await installAgentSkills({ home, statePath, skill: "v1", version: "0.9.8" });
+    assert.deepEqual(result.updated, []);
+    assert.equal(JSON.parse(readFileSync(path.join(skillDir(".claude"), SKILL_MARKER), "utf8")).version, "0.9.8");
+    assert.deepEqual((await installAgentSkills({ home, statePath, skill: "v2", version: "0.9.8" })).updated, [skillDir(".claude")]);
   });
 
   it("goes on to the other folders when one cannot be written", async () => {

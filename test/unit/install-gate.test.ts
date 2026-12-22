@@ -22,7 +22,7 @@ describe("tools while the browser is being installed", () => {
 
   // {} as CdpClient: a tool that got as far as the browser would fail on it, not reply with progress.
   async function connect(cdp: object = {}) {
-    const server = createMcpServer(cdp as CdpClient, "all", true);
+    const server = createMcpServer({ setClientInfo() {}, ...cdp } as unknown as CdpClient, true);
     const client = new Client({ name: "t", version: "0" });
     const [a, b] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(a), client.connect(b)]);
@@ -114,20 +114,13 @@ describe("tools while the browser is being installed", () => {
     await client.close();
   });
 
-  it("off Windows a tool says BrowserDo needs Windows, without asking to call again", async () => {
+  it("where no build of the browser runs, a tool says which computer BrowserDo needs, without asking to call again", async () => {
     setInstallStatus({ phase: "unsupported" });
     const { client, call } = await connect();
     const reply = await call("browser_get_window_info");
     assert.equal(reply.isError, true);
-    assert.match(reply.content[0].text, /needs Windows 10 or 11/);
+    assert.match(reply.content[0].text, /needs (Windows 10 or 11|a Mac with Apple silicon)/);
     assert.doesNotMatch(reply.content[0].text, /call again/);
-    await client.close();
-  });
-
-  it("browser_stop_task still runs: it needs no browser", async () => {
-    setInstallStatus({ phase: "installing" });
-    const { client, call } = await connect();
-    assert.match((await call("browser_stop_task", { taskId: "none" })).content[0].text, /does not exist/);
     await client.close();
   });
 

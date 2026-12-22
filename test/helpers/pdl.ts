@@ -10,10 +10,14 @@ import path from "node:path";
 export interface PdlField {
   name: string;
   optional: boolean;
+  deprecated: boolean;
+  /** A declared type's name, "[]" after it for an array of them; "" for string, number and the like. */
+  type: string;
 }
 
 export interface PdlCommand {
   name: string;
+  deprecated: boolean;
   parameters: PdlField[];
   returns: PdlField[];
 }
@@ -22,6 +26,7 @@ export interface Pdl {
   commands: Map<string, PdlCommand>;
   /** The field table of each `type Foo extends object` (TabInfo, KeyPress, SnapshotTabTarget, ...). */
   types: Map<string, PdlField[]>;
+  deprecatedTypes: Set<string>;
   path: string;
 }
 
@@ -39,12 +44,19 @@ export function findPdl(): string | null {
   return DEFAULT_PDL_PATHS.find((p) => fs.existsSync(p)) ?? null;
 }
 
-const FIELD_RE = /^(\s+)(optional )?(?:array of )?\w+ (\w+)\s*$/;
+// The upstream markers come first, in this order: `experimental deprecated optional`.
+const FIELD_RE = /^(\s+)(?:experimental )?(deprecated )?(optional )?(array of )?(\w+) (\w+)\s*$/;
+
+function field(m: RegExpMatchArray): PdlField {
+  const named = /^[A-Z]/.test(m[5]) ? `${m[5]}${m[4] ? "[]" : ""}` : "";
+  return { name: m[6], optional: !!m[3], deprecated: !!m[2], type: named };
+}
 
 export function parsePdl(pdlPath: string): Pdl {
   const text = fs.readFileSync(pdlPath, "utf8");
   const commands = new Map<string, PdlCommand>();
   const types = new Map<string, PdlField[]>();
+  const deprecatedTypes = new Set<string>();
 
   let mode: "command" | "type" | null = null;
   let command: PdlCommand | null = null;
@@ -57,23 +69,24 @@ export function parsePdl(pdlPath: string): Pdl {
     const line = rawLine.replace(/\s*#.*$/, "");
     if (!line.trim()) continue;
 
-    let m = line.match(/^  command (\w+)/);
+    let m = line.match(/^  (?:experimental )?(deprecated )?command (\w+)/);
     if (m) {
-      command = { name: m[1], parameters: [], returns: [] };
-      commands.set(m[1], command);
+      command = { name: m[2], deprecated: !!m[1], parameters: [], returns: [] };
+      commands.set(m[2], command);
       mode = "command";
       section = null;
       continue;
     }
-    m = line.match(/^  type (\w+) extends/);
+    m = line.match(/^  (?:experimental )?(deprecated )?type (\w+) extends/);
     if (m) {
       typeFields = [];
-      types.set(m[1], typeFields);
+      types.set(m[2], typeFields);
+      if (m[1]) deprecatedTypes.add(m[2]);
       mode = "type";
       section = null;
       continue;
     }
-    if (/^  event \w+/.test(line)) {
+    if (/^  (?:experimental )?(?:deprecated )?event \w+/.test(line)) {
       mode = null;
       continue;
     }
@@ -84,7 +97,7 @@ export function parsePdl(pdlPath: string): Pdl {
       if (!section) continue;
       m = line.match(FIELD_RE);
       if (m && m[1].length === 6) {
-        command![section].push({ name: m[3], optional: !!m[2] });
+        command![section].push(field(m));
       }
       continue;
     }
@@ -93,12 +106,12 @@ export function parsePdl(pdlPath: string): Pdl {
       if (/^    properties\s*$/.test(line)) continue;
       m = line.match(FIELD_RE);
       if (m && m[1].length === 6) {
-        typeFields!.push({ name: m[3], optional: !!m[2] });
+        typeFields!.push(field(m));
       }
     }
   }
 
-  return { commands, types, path: pdlPath };
+  return { commands, types, deprecatedTypes, path: pdlPath };
 }
 
 export function names(fields: PdlField[]): string[] {

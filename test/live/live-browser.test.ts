@@ -1,15 +1,15 @@
+import "../helpers/test-config.js";
 import assert from "node:assert/strict";
 import { describe, it, before, after } from "node:test";
 import * as A from "../../src/browser-actions.js";
 import { CdpClient } from "../../src/cdp-client.js";
 import {
   assertProtocolSupported,
-  discoverWorkingTarget,
   ensureEmbiodyBrowser,
   readBrowserVersion,
 } from "../../src/embiody-browser.js";
-import { loadRuntimeConfigFile } from "../../src/runtime_config.js";
-import { snapshotBlockedReason } from "../../src/runtime_types.js";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 /**
  * Live tests: they need a real Embiody browser and the whole group is skipped by default.
@@ -26,6 +26,12 @@ import { snapshotBlockedReason } from "../../src/runtime_types.js";
  * itself and closes at the end. Tabs that already existed are left alone.
  */
 
+/** A fixture's file URL; a query ("long-page.html?n=3000") is kept as one, not escaped into the name. */
+const fixture = (name: string) => {
+  const [file, query] = name.split("?");
+  return pathToFileURL(path.join(process.cwd(), "test", "fixtures", file)).href + (query ? `?${query}` : "");
+};
+
 const live = process.env.EMBIODY_LIVE_TEST === "1";
 const skip = live ? false : "needs a real browser: set EMBIODY_LIVE_TEST=1 (and EMBIODY_EXE_PATH if required)";
 
@@ -36,15 +42,13 @@ describe("live: the current protocol", { skip }, () => {
   let tab = "";
 
   before(async () => {
-    if (process.env.EMBIODY_TEST_CONFIG) {
-      loadRuntimeConfigFile(process.env.EMBIODY_TEST_CONFIG);
-    }
     port = await ensureEmbiodyBrowser();
     cdp = new CdpClient("127.0.0.1", port);
     await cdp.connect();
     console.log(`  browser: ${await readBrowserVersion(port)}  port ${port}`);
     await assertProtocolSupported(cdp, port);
-    base = await discoverWorkingTarget(cdp);
+    const [first] = await A.browserGetWindowInfo(cdp);
+    base = { windowId: first.windowId, tabId: first.tabs[0].tabId };
   });
 
   after(async () => {
@@ -288,7 +292,7 @@ describe("live: the current protocol", { skip }, () => {
       tabId: tab,
     });
     assert.ok(stop.ok, stop.text);
-    assert.equal(stop.data!.reason, "agentRequested");
+    assert.equal(stop.data?.humanPrompt, undefined, "a tab the agent handed over comes back without asking");
 
     // Writing works again once control is taken back.
     const after = await A.browserClick(cdp, {
@@ -367,9 +371,8 @@ describe("live: the current protocol", { skip }, () => {
 
   it("a background tab handed to a person can still be captured (it used to hang)", async () => {
     // Before 0.9.0.0 this asserted a hang: a tab that was no longer an agent tab got no forced paint, so a
-    // capture waited forever, and the runtime had to rule such tabs out first. Since 0.9.0.0
-    // (likely the kernel's "support background tab" change) it answers in about a second with an image,
-    // so the rule is gone. Should this go red, bring the rule in snapshotBlockedReason back.
+    // capture waited forever. Since 0.9.0.0 (likely the kernel's "support background tab" change) it
+    // answers in about a second with an image.
     const r = await A.browserAddNewTab(cdp, {
       windowId: base.windowId,
       url: "https://example.com/",
@@ -388,7 +391,6 @@ describe("live: the current protocol", { skip }, () => {
       const info = A.findTab(await A.browserGetWindowInfo(cdp), base.windowId, t);
       assert.equal(info?.isAgentTab, false, "after a handover it should no longer be an agent tab");
       assert.equal(info?.isForeground, false, "and it should still be in the background");
-      assert.equal(snapshotBlockedReason({ tabId: t, url: info!.url }), null);
 
       const reply = await cdp.sendCommand(
         "Embiody.browserTakeSnapshot",
@@ -492,11 +494,6 @@ describe("live: the current protocol", { skip }, () => {
         /new-tab-page/,
         "chrome://newtab lands on chrome://new-tab-page/",
       );
-      assert.equal(
-        snapshotBlockedReason({ tabId: t, url: info!.url }),
-        null,
-        "the runtime must not treat it as an uncapturable tab",
-      );
       const snap = await A.takeSnapshot(cdp, {
         windowId: base.windowId,
         tabId: t,
@@ -580,9 +577,7 @@ describe("live: the current protocol", { skip }, () => {
       // -- Case 3: a same-document DOM swap (using the repro page in the repository; it swaps on its own
       //    timer, so no Runtime.evaluate is needed — which tab that command lands on is not controllable) --
       const reproPage =
-        "file:///" +
-        process.cwd().split("\\").join("/") +
-        "/test/fixtures/stale-emsn-repro.html";
+        fixture("stale-emsn-repro.html");
       await A.browserNavigate(cdp, {
         url: reproPage,
         ...T,
@@ -646,9 +641,7 @@ describe("live: the current protocol", { skip }, () => {
     // session-scoped grant, and of those the model will meet, only geolocation qualifies — so this one
     // case verifies all five actions appear in availableActions.
     const page =
-      "file:///" +
-      process.cwd().split("\\").join("/") +
-      "/test/fixtures/permission-popup.html";
+      fixture("permission-popup.html");
     const opened = await A.browserAddNewTab(cdp, {
       windowId: base.windowId,
       url: page,
@@ -736,8 +729,6 @@ describe("live: the current protocol", { skip }, () => {
 
   // ------------------------------------------- 2026-09-28 kernel deliveries
 
-  const fixture = (name: string) =>
-    "file:///" + process.cwd().split("\\").join("/") + "/test/fixtures/" + name;
 
   /** Entries of an annotatedContent tree with their text and the address they are in (inherited from the nearest ancestor that has one). */
   function entries(tree: any): Array<{ node: any; text: string; href?: string }> {
@@ -813,7 +804,7 @@ describe("live: the current protocol", { skip }, () => {
       ];
       for (const [way, label, button] of ways) {
         const shot = await A.takeSnapshot(cdp, { windowId: base.windowId, tabId: t, image: false });
-        const emsn = Number([...(shot.emsnLines ?? [])].find(([, line]) => label.test(line))![0]);
+        const emsn = Number(/^\t*(\d+) /.exec(shot.rendered.split("\n").find((line) => label.test(line))!)![1]);
         const before = new Set((await A.browserGetWindowInfo(cdp)).flatMap((w) => w.tabs.map((x) => x.tabId)));
         const click = await A.browserClick(cdp, { windowId: base.windowId, tabId: t, snapshotId: shot.snapshotId, emsn, button });
         assert.ok(click.ok, click.text);

@@ -135,7 +135,7 @@ describe("deriving the profile directory", () => {
       EMBIODY_USER_DATA_DIR: undefined,
       EMBIODY_EXE_PATH: undefined,
     });
-    assert.match(dir, /Embiody[\\/]Embiody[\\/]User Data$/);
+    assert.match(dir, process.platform === "darwin" ? /Embiody\/Embiody$/ : /Embiody[\\/]Embiody[\\/]User Data$/);
   });
 
   it("derives its own profile for a custom exe, never sharing the installed build's", async () => {

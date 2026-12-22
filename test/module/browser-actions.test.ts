@@ -21,9 +21,8 @@ const cdpWith = (over: Record<string, unknown> = {}) =>
 const SNAP = { snapshotId: "snap-1" };
 
 describe("browser-actions: does this annotatedContent count as empty", () => {
-  // An empty list breaks two gates at once: the model gets 0 lines and has nowhere to start, and the
-  // executor's number gate checks allowed.size and lets everything through when the list is empty. So
-  // "counts as empty" has to match "the model can see nothing".
+  // Let through, an empty list leaves the model 0 lines to start from and every number refused as never
+  // shown. So "counts as empty" has to match "the model can see nothing".
   const el = '{"node_name":"P","emsn":"1","text_runs":[{"text":"alpha"}]}';
   const cases: Array<[string, string, boolean]> = [
     ["holds an element", `{"children":[${el}]}`, false],
@@ -112,6 +111,44 @@ describe("browser-actions: a navigation reply can only be read through loadStatu
     assert.match(r.text, /final\.test\/landed/);
     assert.doesNotMatch(r.text, /landed at https:\/\/short\.test/);
   });
+
+  // A page with an image that never loads: the browser waits out timeoutMs and says firstPaint,
+  // which alone read to the agent as if waitUntil had been ignored (trial 2026-12-20).
+  it("short of the waitUntil asked for once the wait ran out, the reply says it waited the whole time", async () => {
+    const slow = (loadStatus: string) => () =>
+      new Promise((resolve) => setTimeout(() => resolve(navReply({ loadStatus })), 60));
+    const short = await A.browserNavigate(cdpWith({ "Embiody.browserNavigate": slow("firstPaint") }).asCdp(), {
+      url: "https://a.test/", waitUntil: "load", timeoutMs: 50, ...TARGET,
+    });
+    assert.equal(short.ok, true);
+    assert.match(short.text, /loadStatus=firstPaint.*waited the whole 50 ms for the page to finish loading/);
+    const noPaint = await A.browserReload(cdpWith({ "Embiody.browserReload": slow("committed") }).asCdp(), {
+      waitUntil: "firstPaint", timeoutMs: 50, ...TARGET,
+    });
+    assert.match(noPaint.text, /waited the whole 50 ms for the page to draw something/);
+  });
+
+  it("an arrival short of waitUntil that came before the wait ran out (back within the page) or of title says nothing more", async () => {
+    const quick = await A.browserNavigate(cdpWith({ "Embiody.browserNavigate": () => navReply({ loadStatus: "committed" }) }).asCdp(), {
+      url: "https://a.test/#b", waitUntil: "load", timeoutMs: 5000, ...TARGET,
+    });
+    assert.doesNotMatch(quick.text, /waited the whole/);
+    const title = await A.browserNavigate(cdpWith({ "Embiody.browserNavigate": () => new Promise((r) => setTimeout(() => r(navReply({ loadStatus: "committed" })), 60)) }).asCdp(), {
+      url: "https://a.test/", waitUntil: "title", timeoutMs: 50, ...TARGET,
+    });
+    assert.doesNotMatch(title.text, /waited the whole/);
+  });
+
+  // The browser runs it in the page and then waits for a page that never comes.
+  it("a javascript: URL is refused before reaching the browser, in a new tab too", async () => {
+    const cdp = cdpWith();
+    const r = await A.browserNavigate(cdp.asCdp(), { url: " JavaScript:alert(1)", ...TARGET });
+    assert.equal(r.ok, false);
+    assert.match(r.text, /is a script, not a page address/);
+    const t = await A.browserAddNewTab(cdp.asCdp(), { url: "javascript:void 0", windowId: "900" });
+    assert.equal(t.ok, false);
+    assert.equal(cdp.callsTo("Embiody.browserNavigate").length + cdp.callsTo("Embiody.browserNewTab").length, 0);
+  });
 });
 
 describe("browser-actions: an unrecognised loadStatus must fail safe", () => {
@@ -164,7 +201,7 @@ describe("browser-actions: opening a tab and loading a page are two things", () 
       assert.equal(r.ok, true, "the tab was created, so this cannot be a failure: " + r.text);
       assert.equal(r.data?.tabId, "2002", "the tabId must not be lost");
       assert.match(r.text, /The tab itself was created/);
-      assert.match(r.text, /browserNavigate/, "the model must be told what to do next");
+      assert.match(r.text, /browser_navigate/, "the model must be told what to do next");
       assert.match(r.text, new RegExp(bad), "the fact that loading failed must be said too");
     });
   }
@@ -281,7 +318,7 @@ describe("browser-actions: history navigation with nowhere to go is a hard error
     assert.equal(r.ok, false);
     assert.match(r.text, /Go back failed: this tab has no history entry/);
     assert.match(r.text, /Do not retry/);
-    assert.match(r.text, /browserNavigate/);
+    assert.match(r.text, /browser_navigate/);
   });
 
   it("browserGoForward likewise", async () => {
@@ -450,7 +487,7 @@ describe("browser-actions: the popups a snapshot brings back (scoped in three la
     assert.equal(shot.annotatedImage, undefined);
     assert.equal(shot.noImageReason, note);
     assert.equal(shot.loadingMessage, undefined, "it is not the captured-while-loading note");
-    assert.ok(shot.emsnLines?.size, "the numbers are kept");
+    assert.ok(shot.emsns?.size, "the numbers are kept");
   });
 
   it("with no picture asked for, the browser's message is kept as the page's note", async () => {
@@ -511,14 +548,28 @@ describe("browser-actions: the five actions of browserClosePopupBubble", () => {
     });
   }
 
-  it("a value outside the five is refused at this layer, pointing at the conservative option", async () => {
+  it("a page's confirm or prompt is answered with accept, and a prompt with promptText", async () => {
+    const cdp = cdpWith({
+      "Embiody.browserClosePopupBubble": () => ({ closed: true, types: ["pageDialog"], appliedAction: "accept" }),
+    });
+    const r = await A.browserClosePopupBubble(cdp.asCdp(), { action: "accept", promptText: "Ann", ...TARGET });
+    assert.equal(r.ok, true);
+    assert.match(r.text, /answered the page's dialog with accept/);
+    assert.doesNotMatch(r.text, /permission/);
+    const sent = cdp.lastCall("Embiody.browserClosePopupBubble").params;
+    assert.deepEqual([sent.action, sent.promptText], ["accept", "Ann"]);
+    await A.browserClosePopupBubble(cdp.asCdp(), { action: "dismiss", ...TARGET });
+    assert.ok(!("promptText" in cdp.lastCall("Embiody.browserClosePopupBubble").params), "an older browser refuses the name");
+  });
+
+  it("a value outside the six is refused at this layer, pointing at the conservative option", async () => {
     const cdp = cdpWith();
     const r = await A.browserClosePopupBubble(cdp.asCdp(), {
-      action: "accept",
+      action: "approve",
       ...TARGET,
     });
     assert.equal(r.ok, false);
-    assert.ok(r.text.includes("allowOnce/allow/deny/dismiss/ignore"), r.text);
+    assert.ok(r.text.includes("accept/allowOnce/allow/deny/dismiss/ignore"), r.text);
     assert.match(r.text, /dismiss/);
     assert.deepEqual(cdp.calls, [], "it must not be sent");
   });
@@ -588,30 +639,15 @@ describe("browser-actions: human handover", () => {
     const r = await A.browserStartHumanControl(cdpWith().asCdp(), { ...TARGET });
     assert.equal(r.ok, true);
     assert.match(r.text, /snapshots/);
-    assert.match(r.text, /browserStopHumanControl/);
+    assert.match(r.text, /browser_stop_human_control/);
     assert.equal(r.data?.humanControl, true);
   });
 
-  it("the person took over and refuses to give it back -> ok=false, carrying the reason", async () => {
-    const cdp = cdpWith({
-      "Embiody.browserStopHumanControl": {
-        success: false,
-        reason: "userTookOver",
-      },
-    });
+  it("the person refuses to give the tab -> ok=false", async () => {
+    const cdp = cdpWith({ "Embiody.browserStopHumanControl": { success: false } });
     const r = await A.browserStopHumanControl(cdp.asCdp(), { ...TARGET });
     assert.equal(r.ok, false);
-    assert.match(r.text, /userTookOver/);
-    assert.match(r.text, /has not given it back/);
-  });
-
-  it("reason=none means it was never taken over, which is normal", async () => {
-    const cdp = cdpWith({
-      "Embiody.browserStopHumanControl": { success: true, reason: "none" },
-    });
-    const r = await A.browserStopHumanControl(cdp.asCdp(), { ...TARGET });
-    assert.equal(r.ok, true);
-    assert.match(r.text, /was not under human control/);
+    assert.match(r.text, /did not hand this tab to the agent/);
   });
 });
 
@@ -691,6 +727,25 @@ describe("browser-actions: clicking and typing", () => {
   });
 });
 
+describe("browser-actions: an action that got no answer may have acted", () => {
+  it("a click or a drag says to snapshot before doing it again", async () => {
+    const cdp = cdpWith({
+      "Embiody.browserClick": new Error("CDP command timeout: Embiody.browserClick"),
+      "Embiody.browserDrag": new Error("CDP not connected"),
+    });
+    const click = await A.browserClick(cdp.asCdp(), { emsn: 3, ...TARGET, ...SNAP });
+    assert.match(click.text, /may have taken effect anyway, or a page dialog .* take a snapshot before doing it again/);
+    const drag = await A.browserDrag(cdp.asCdp(), { emsn: 3, toEmsn: 4, ...TARGET, ...SNAP });
+    assert.match(drag.text, /may have taken effect anyway/);
+  });
+
+  it("keys get time for every press and the pauses between them", async () => {
+    const cdp = cdpWith({ "Embiody.browserPressKey": { success: true } });
+    await A.browserPressKey(cdp.asCdp(), { keys: [{ key: "ArrowDown", repeatCount: 100 }], repeatDelayMs: 400, ...TARGET, ...SNAP });
+    assert.equal(cdp.lastCall("Embiody.browserPressKey").timeoutMs, 100 * 400 + 5000);
+  });
+});
+
 describe("browser-actions: typing at a place", () => {
   it("sends the place, and quotes the lines read back", async () => {
     const cdp = cdpWith({ "Embiody.browserInputText": { success: true, editedText: '好的，‸我很"喜欢"\t' } });
@@ -738,6 +793,17 @@ describe("browser-actions: pressing keys", () => {
     assert.equal(call.params.snapshotId, SNAP.snapshotId);
     assert.ok(!call.wireKeys.includes("repeatDelayMs"), "unset, the kernel's default applies");
     assert.equal(r.text, "Pressed End, ArrowLeft x2, Enter");
+  });
+
+  it("ControlOrMeta goes out as Control off a Mac, for a browser that knows only Control", async () => {
+    for (const [key, sent] of [["ControlOrMeta+A", "Control+A"], ["Shift+controlormeta+Z", "Shift+Control+Z"], ["Meta+A", "Meta+A"], ["End", "End"]]) {
+      assert.equal(A.plainControl(key, "win32"), sent);
+      assert.equal(A.plainControl(key, "darwin"), key);
+    }
+    const cdp = cdpWith();
+    const r = await A.browserPressKey(cdp.asCdp(), { keys: [{ key: "ControlOrMeta+Z", repeatCount: 2 }], ...TARGET, ...SNAP });
+    assert.deepEqual(cdp.lastCall("Embiody.browserPressKey").params.keys, [{ key: A.plainControl("ControlOrMeta+Z"), repeatCount: 2 }]);
+    assert.equal(r.text, "Pressed ControlOrMeta+Z x2", "named as the agent wrote it");
   });
 
   it("a refused key is a failure carrying the kernel's reason", async () => {
@@ -855,6 +921,16 @@ describe("browser-actions: scrolling", () => {
     assert.equal(cdp.lastCall("Embiody.browserScroll").params.toY, 0);
   });
 
+  it("whole pixels within 32 bits: past that the browser refuses the number, and the page's end is as far as any", async () => {
+    const cdp = cdpWith();
+    await A.browserScroll(cdp.asCdp(), { toY: 1e12, ...TARGET });
+    assert.equal(cdp.lastCall("Embiody.browserScroll").params.toY, 2147483647);
+    await A.browserScroll(cdp.asCdp(), { deltaY: -1e12, ...TARGET });
+    assert.equal(cdp.lastCall("Embiody.browserScroll").params.deltaY, -2147483647);
+    await A.browserScroll(cdp.asCdp(), { toY: 500.6, ...TARGET });
+    assert.equal(cdp.lastCall("Embiody.browserScroll").params.toY, 501);
+  });
+
   it("aimed at an element: onEmsn goes out with the snapshotId, and without one it is refused", async () => {
     const cdp = cdpWith();
     await A.browserScroll(cdp.asCdp(), { deltaY: 300, onEmsn: 3, ...TARGET, ...SNAP });
@@ -872,6 +948,44 @@ describe("browser-actions: scrolling", () => {
     const r = await A.browserScroll(cdp.asCdp(), { toY: 999999, ...TARGET });
     assert.equal(r.ok, true);
     assert.ok(!cdp.lastCall("Embiody.browserScroll").wireKeys.includes("snapshotId"));
+  });
+});
+
+// The browser takes whole numbers; a point read off a snapshot's bbox (85.5) was refused with a
+// raw "int32 value expected" (release-check walk, 2026-12-20).
+describe("browser-actions: fractions are sent as whole numbers", () => {
+  it("points and distances of click, hover, drag and scroll", async () => {
+    const cdp = cdpWith();
+    await A.browserClick(cdp.asCdp(), { x: 85.5, y: 202.4, ...TARGET, ...SNAP });
+    await A.browserMove(cdp.asCdp(), { x: 1.6, y: 2.2, ...TARGET, ...SNAP });
+    await A.browserDrag(cdp.asCdp(), { x: 85.5, y: 202.5, toX: 10.2, toY: 20.7, ...TARGET, ...SNAP });
+    await A.browserDrag(cdp.asCdp(), { emsn: 1, dx: -3.5, dy: 4.4, ...TARGET, ...SNAP });
+    const scrolled = await A.browserScroll(cdp.asCdp(), { deltaY: 9.5, onX: 3.4, onY: 4.6, speed: 50.5, ...TARGET, ...SNAP });
+    const click = cdp.lastCall("Embiody.browserClick").params;
+    const move = cdp.lastCall("Embiody.browserMove").params;
+    const [toPoint, byOffset] = cdp.callsTo("Embiody.browserDrag").map((c) => c.params);
+    const scroll = cdp.lastCall("Embiody.browserScroll").params;
+    assert.deepEqual([click.x, click.y, move.x, move.y], [86, 202, 2, 2]);
+    assert.deepEqual([toPoint.x, toPoint.y, toPoint.toX, toPoint.toY], [86, 203, 10, 21]);
+    assert.deepEqual([byOffset.dx, byOffset.dy], [-3, 4]);
+    assert.deepEqual([scroll.deltaY, scroll.onX, scroll.onY, scroll.speed], [10, 3, 5, 51]);
+    assert.match(scrolled.text, /Y:10px/, "the reply says what was sent");
+  });
+
+  it("milliseconds of drag, keys, scroll, navigation and snapshot", async () => {
+    const cdp = cdpWith();
+    await A.browserDrag(cdp.asCdp(), { emsn: 1, toEmsn: 2, holdMs: 99.9, settleMs: 0.4, ...TARGET, ...SNAP });
+    await A.browserPressKey(cdp.asCdp(), { keys: [{ key: "a" }], repeatDelayMs: 10.5, ...TARGET, ...SNAP });
+    await A.browserScroll(cdp.asCdp(), { deltaY: 1, repeatCount: 2, repeatDelayMs: 10.5, timeoutMs: 5000.5, ...TARGET });
+    await A.browserNavigate(cdp.asCdp(), { url: "https://a.test/", timeoutMs: 8000.5, ...TARGET });
+    await A.takeSnapshot(cdp.asCdp(), { timeoutMs: 5000.5, ...TARGET });
+    const drag = cdp.lastCall("Embiody.browserDrag").params;
+    const scroll = cdp.lastCall("Embiody.browserScroll").params;
+    assert.deepEqual([drag.holdMs, drag.settleMs], [100, 0]);
+    assert.equal(cdp.lastCall("Embiody.browserPressKey").params.repeatDelayMs, 11);
+    assert.deepEqual([scroll.repeatDelayMs, scroll.timeoutMs], [11, 5001]);
+    assert.equal(cdp.lastCall("Embiody.browserNavigate").params.timeoutMs, 8001);
+    assert.equal(cdp.lastCall("Embiody.browserTakeSnapshot").params.timeoutMs, 5001);
   });
 });
 
@@ -1053,7 +1167,7 @@ describe("browser-actions: the shape of takeSnapshot / takeSnapshots", () => {
       {
         windowId: TARGET.windowId,
         tabs: [
-          { tabId: TARGET.tabId, returnImage: true, returnAnnotatedImage: true },
+          { tabId: TARGET.tabId, returnImage: false, returnAnnotatedImage: true },
         ],
       },
     ]);
@@ -1066,12 +1180,7 @@ describe("browser-actions: the shape of takeSnapshot / takeSnapshots", () => {
     }
   });
 
-  it("returnImage follows the config (snapshot.returnImage) and is on by default", async () => {
-    // It was originally hard-coded to false on the grounds that the annotated image is a superset of the
-    // raw one. **That reasoning was wrong**: the number labels cover the elements they label, badly so on
-    // dense controls (in Ctrip's calendar, adjacent numbers like 161/162 and 150/149 overlap and the
-    // dates in the cells become unreadable). The two are pixel aligned, so the model can read the covered
-    // content back off the raw one by coordinate; measured, images are 8% of the prompt.
+  it("asks for the raw image only when snapshots are saved: no tool returns it", async () => {
     const cdp = cdpWith();
     await A.takeSnapshots(cdp.asCdp(), {
       targets: [
@@ -1079,18 +1188,8 @@ describe("browser-actions: the shape of takeSnapshot / takeSnapshots", () => {
         { windowId: "900", tabId: "1002" },
       ],
     });
-    const tabs = (cdp.lastCall("Embiody.browserTakeSnapshot").params as any)
-      .targets[0].tabs;
-    assert.deepEqual(
-      tabs.map((t: any) => t.returnImage),
-      [true, true],
-      "the raw image should be requested by default too",
-    );
-    // returnAnnotatedImage is always wanted — the numbers exist only on the annotated image.
-    assert.deepEqual(
-      tabs.map((t: any) => t.returnAnnotatedImage),
-      [true, true],
-    );
+    const tabs = (cdp.lastCall("Embiody.browserTakeSnapshot").params as any).targets[0].tabs;
+    assert.deepEqual(tabs.map((t: any) => [t.returnImage, t.returnAnnotatedImage]), [[false, true], [false, true]]);
   });
 
   it("a window is sent once and a tab is sent once (a duplicate makes the kernel refuse the whole command)", async () => {
@@ -1178,7 +1277,7 @@ describe("browser-actions: the shape of takeSnapshot / takeSnapshots", () => {
 
   it("a reply tree that does not line up with the request fails the whole batch, never indexing by a shifted position", async () => {
     // The consequence of a shift is taking tab A's numbers for tab B's, with the model then acting on a
-    // different page. That is far worse than "no images this round", so failing the whole batch is better.
+    // different page. That is far worse than "no images this time", so failing the whole batch is better.
     const cdp = cdpWith({
       "Embiody.browserTakeSnapshot": () => ({ windows: [], browserPopups: [] }),
     });
@@ -1503,7 +1602,7 @@ describe("browser-actions: which capture failures are not worth retrying", () =>
         "1001",
         "This page is about:blank, so there is nothing on it to number. Another snapshot will say the same.",
       ),
-      /blank page.*browserNavigate/s,
+      /blank page.*browser_navigate/s,
     );
     assert.match(
       A.explainEmptySnapshot("1001", "This page reported no elements at all. … snapshot it again …"),
@@ -1577,6 +1676,19 @@ describe("browser-actions: wait parameters of the navigation commands", () => {
     const call = cdp.lastCall("Embiody.browserGoBack");
     assert.equal(call.params.waitUntil, "commit");
     assert.equal(call.params.timeoutMs, 2500);
+  });
+
+  it("a long timeoutMs: the connection waits past it, so the kernel's reply still arrives", async () => {
+    const cdp = cdpWith();
+    const long = { windowId: TARGET.windowId, timeoutMs: 40_000 };
+    await A.browserAddNewTab(cdp.asCdp(), long);
+    await A.browserNavigate(cdp.asCdp(), { url: "https://a.test/", ...TARGET, ...long });
+    await A.browserReload(cdp.asCdp(), { ...TARGET, ...long });
+    await A.browserGoBack(cdp.asCdp(), { ...TARGET, ...long });
+    for (const m of ["NewTab", "Navigate", "Reload", "GoBack"]) {
+      const call = cdp.lastCall(`Embiody.browser${m}`);
+      assert.ok(call.timeoutMs! > 40_000, `${m}: ${call.timeoutMs}`);
+    }
   });
 });
 
@@ -1694,7 +1806,7 @@ describe("browser-actions: odd snapshot replies", () => {
     });
     const batch = await A.takeSnapshots(cdp.asCdp(), { targets: [{ ...TARGET }] });
     assert.equal(batch.snapshots.length, 0);
-    assert.match(batch.failures[0].reason, /about:blank.*browserNavigate/);
+    assert.match(batch.failures[0].reason, /about:blank.*browser_navigate/);
     assert.equal(A.snapshotRetryIsPointless(batch.failures[0]), true);
   });
 
@@ -1704,22 +1816,20 @@ describe("browser-actions: odd snapshot replies", () => {
         snapshotReply(p, {
           success: false,
           message: "The page did not answer",
-          popups: [{ type: "beforeUnload", availableActions: [] }],
+          popups: [
+            { type: "beforeUnload", availableActions: [] },
+            { type: "picker", control: "date", availableActions: ["dismiss"] },
+          ],
         }),
     });
     const batch = await A.takeSnapshots(cdp.asCdp(), { targets: [{ ...TARGET }] });
     assert.match(batch.failures[0].reason, /popups blocking this tab: .*beforeUnload/);
+    assert.doesNotMatch(batch.failures[0].reason, /picker/, "a picker blocks nothing");
     assert.equal(batch.failures[0].raw, "The page did not answer");
   });
 });
 
 describe("browser-actions: other replies", () => {
-  it("browserStopHumanControl after the agent's own handover says so", async () => {
-    const r = await A.browserStopHumanControl(cdpWith().asCdp(), { ...TARGET });
-    assert.equal(r.ok, true);
-    assert.match(r.text, /the agent handing over/);
-  });
-
   it("browserClosePopupBubble refused by the kernel carries its words", async () => {
     const cdp = cdpWith({
       "Embiody.browserClosePopupBubble": new Error('this prompt does not offer "allowOnce"; it offers allow, deny, dismiss'),
@@ -1729,7 +1839,7 @@ describe("browser-actions: other replies", () => {
     assert.match(r.text, /it offers allow, deny, dismiss/);
   });
 
-  // As browserNewWindow: with no tabId the runtime has no tab to work in.
+  // As browserNewWindow: with no tabId the caller has no tab to work in.
   it("a new tab reply with no tabId is not a success", async () => {
     const cdp = cdpWith({ "Embiody.browserNewTab": () => ({ windowId: "900", loadStatus: "committed" }) });
     const r = await A.browserAddNewTab(cdp.asCdp(), { windowId: "900" });
@@ -1813,16 +1923,22 @@ describe("browser-actions: the person was asked first (extraInfo.humanPrompt)", 
     assert.equal((r.data?.humanPrompt as any)?.outcome, "gaveUp");
   });
 
-  it("taking control back: gaveUp and withdrawn are not the person refusing", async () => {
+  it("taking control back: gaveUp and withdrawn are not the person refusing; nobody answering hands the tab over", async () => {
     for (const outcome of ["gaveUp", "withdrawn"]) {
-      const cdp = cdpWith({ "Embiody.browserStopHumanControl": { success: false, reason: "userTookOver", ...asked(outcome) } });
+      const cdp = cdpWith({ "Embiody.browserStopHumanControl": { success: false, ...asked(outcome) } });
       const r = await A.browserStopHumanControl(cdp.asCdp(), { ...TARGET });
       assert.equal(r.ok, false);
       assert.match(r.text, /^Control was not taken back: /);
-      assert.doesNotMatch(r.text, /deliberately/);
+      assert.doesNotMatch(r.text, /did not hand/);
     }
-    const refused = cdpWith({ "Embiody.browserStopHumanControl": { success: false, reason: "userTookOver", ...asked("answered") } });
+    const refused = cdpWith({ "Embiody.browserStopHumanControl": { success: false, ...asked("answered") } });
     const r = await A.browserStopHumanControl(refused.asCdp(), { ...TARGET });
-    assert.match(r.text, /deliberately.*asked first: they answered/);
+    assert.match(r.text, /did not hand.*asked first: they answered/);
+
+    const allowed = cdpWith({ "Embiody.browserStopHumanControl": { success: true, ...asked("timedOut") } });
+    const a = await A.browserStopHumanControl(allowed.asCdp(), { ...TARGET });
+    assert.equal(a.ok, true);
+    assert.match(a.text, /agent has control.*asked first: nobody answered/);
+    assert.equal((a.data?.humanPrompt as any)?.outcome, "timedOut");
   });
 });

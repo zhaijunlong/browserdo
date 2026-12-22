@@ -5,38 +5,44 @@ import os from "node:os";
 import path from "node:path";
 import { after, describe, it } from "node:test";
 
-// Shared-profile mode, with resetProfile on, and the person's folders moved into a temp
+// Shared-profile mode, with resetProfile on, and the person's folders (HOME on a Mac) moved into a temp
 // directory: if the refusal below ever failed, it would delete only that. config.ts reads these
 // once when it loads, so they are set before importing it.
 const home = mkdtempSync(path.join(os.tmpdir(), "browserdo-shared-"));
 delete process.env.EMBIODY_USER_DATA_DIR;
 delete process.env.EMBIODY_EXE_PATH;
 process.env.LOCALAPPDATA = home;
+process.env.HOME = home;
 process.env.EMBIODY_RESET_PROFILE = "1";
 process.env.EMBIODY_DEBUG_LOG = path.join(home, "debug.log");
 const { EMBIODY_USER_DATA_DIR, SHARED_PROFILE, expandPolicyPath, sharedUserDataDir } = await import("../../src/config.js");
-const { SHARED_LAUNCH_ARGS, readExistingPort, resetUserDataDir } = await import("../../src/embiody-browser.js");
+const { sharedLaunchArgs, connectionsTurnedOff, readExistingPort, resetUserDataDir } = await import("../../src/embiody-browser.js");
 
 after(() => rmSync(home, { recursive: true, force: true }));
 
 describe("sharing the person's own Embiody", () => {
   it("is the default, in the browser's own user data folder", () => {
     assert.equal(SHARED_PROFILE, true);
-    assert.equal(EMBIODY_USER_DATA_DIR, path.join(home, "Embiody", "Embiody", "User Data"));
+    assert.equal(
+      EMBIODY_USER_DATA_DIR,
+      process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support", "Embiody", "Embiody")
+        : path.join(home, "Embiody", "Embiody", "User Data"),
+    );
   });
 
   it("follows the UserDataDir policy when one is set, expanding its per-user variables", () => {
-    assert.equal(sharedUserDataDir("C:/path/to/${user_name}/Embiody"), `C:/path/to/${process.env.USERNAME}/Embiody`);
-    const env = { LOCALAPPDATA: "C:/path/to/L", APPDATA: "C:/path/to/R", USERPROFILE: "C:/path/to/U" };
+    assert.equal(sharedUserDataDir("C:/path/to/Embiody"), "C:/path/to/Embiody");
+    const env = { LOCALAPPDATA: "C:/path/to/L", APPDATA: "C:/path/to/R", USERPROFILE: "C:/path/to/U", USERNAME: "u" };
     assert.equal(
-      expandPolicyPath("${local_app_data}/a|${roaming_app_data}|${profile}", env),
-      "C:/path/to/L/a|C:/path/to/R|C:/path/to/U",
+      expandPolicyPath("${local_app_data}/a|${roaming_app_data}|${profile}|${user_name}", env),
+      "C:/path/to/L/a|C:/path/to/R|C:/path/to/U|u",
     );
     assert.equal(expandPolicyPath("${unknown}/x", env), "${unknown}/x", "a variable it cannot fill is left as written");
   });
 
   it("starts the browser as a double-click would, on the Default profile, with none of our flags", () => {
-    assert.deepEqual(SHARED_LAUNCH_ARGS, ["--profile-directory=Default"]);
+    assert.deepEqual(sharedLaunchArgs(), ["--profile-directory=Default"]);
   });
 
   it("refuses resetProfile rather than delete the person's profile", async () => {
@@ -81,5 +87,15 @@ describe("reading the browser's port file", () => {
     assert.equal(readExistingPort(dir), null);
     write("EmbiodyAgentPort", "not-a-port\n");
     assert.equal(readExistingPort(dir), null);
+  });
+
+  it("tells agent connections turned off in chrome://dashboard from a missing port", () => {
+    clear();
+    assert.equal(connectionsTurnedOff(dir), false);
+    write("EmbiodyAgentPort", "disabled\n");
+    assert.equal(connectionsTurnedOff(dir), true);
+    assert.equal(readExistingPort(dir), null);
+    write("EmbiodyAgentPort", `51234\n/devtools/browser/abc\n${process.pid}\n`);
+    assert.equal(connectionsTurnedOff(dir), false);
   });
 });

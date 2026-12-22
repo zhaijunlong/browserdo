@@ -1,30 +1,54 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { cp, rm, unlink, writeFile } from "node:fs/promises";
+import { constants, existsSync, readdirSync, readFileSync } from "node:fs";
+import { access, cp, mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { CdpClient } from "./cdp-client.js";
-import { browserGetWindowInfo } from "./browser-actions.js";
-import type { WindowInfo } from "./runtime_types.js";
 import {
   CDP_DEFAULT_HOST,
   EMBIODY_APP_PATHS_KEYS,
   EMBIODY_GITHUB_DOWNLOAD_BASE,
   EMBIODY_INSTALLER_NAME,
+  EMBIODY_MAC_TEAM_ID,
   EMBIODY_PROFILE_BASELINE,
   EMBIODY_RELEASES_PAGE_URL,
   EMBIODY_RESET_PROFILE,
   EMBIODY_USER_DATA_DIR,
   SHARED_PROFILE,
+  browserSystem,
+  chosenBrowser,
+  type ChosenBrowser,
 } from "./config.js";
-import { acquireInstallLock, readInstallLock } from "./install_lock.js";
+import { acquireInstallLock, launchLockPipe, readInstallLock } from "./install_lock.js";
 import { noteInstalled } from "./install_notice.js";
-import { getInstallStatus, onInstallRecheck, setInstallStatus, type InstallStatus } from "./install_status.js";
+import { onReinstall, readInstallation, reinstallApproved } from "./install_record.js";
+import { MAC_EXE, installedMacExe, macAppDirs } from "./mac_app.js";
+import {
+  getInstallStatus,
+  installProgress,
+  onInstallRecheck,
+  paceMeter,
+  setInstallStatus,
+  type InstallStatus,
+} from "./install_status.js";
 import { appendDebugLog } from "./logger.js";
+import { readRegistryString } from "./registry.js";
 
 const execFileAsync = promisify(execFile);
+
+/**
+ * Windows PowerShell 5.1 and the environment to run it in. Started from PowerShell 7, the
+ * inherited PSModulePath points at 7's modules, which 5.1 then loads and fails in: the installer's
+ * signature always read as invalid.
+ */
+export function windowsPowerShell(extra: NodeJS.ProcessEnv = {}): { exe: string; env: NodeJS.ProcessEnv } {
+  const root = process.env.SystemRoot;
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra };
+  for (const k of Object.keys(env)) if (k.toLowerCase() === "psmodulepath") delete env[k];
+  return { exe: root ? path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe", env };
+}
 
 /**
  * Default flags for launching Embiody: the smallest safe set for "visible, real browsing".
@@ -83,12 +107,16 @@ export function buildLaunchArgs(): string[] {
 }
 
 /**
- * Starting the person's own browser: as a double-click would, plus the Default profile, so it
- * opens that profile rather than the last used one or the profile picker. Their browser opens
- * CDP on its own (always-on CDP); our flags would change how their browser behaves, and are
- * ignored anyway when it is already running.
+ * Starting the person's own browser: as a double-click would, plus the profile the agent works in
+ * (Default, or the one the entry names, with its user data folder), so it opens that profile rather
+ * than the last used one or the profile picker. Their browser opens CDP on its own (always-on CDP);
+ * our flags would change how their browser behaves, and are ignored anyway when it is already running.
  */
-export const SHARED_LAUNCH_ARGS = ["--profile-directory=Default"];
+export function sharedLaunchArgs(chosen: ChosenBrowser | null = chosenBrowser()): string[] {
+  return chosen
+    ? [`--user-data-dir=${chosen.userDataDir}`, `--profile-directory=${chosen.profile}`]
+    : ["--profile-directory=Default"];
+}
 
 /**
  * The installed embiody.exe from its App Paths entry, or null when there is none or it points at
@@ -100,13 +128,7 @@ export const SHARED_LAUNCH_ARGS = ["--profile-directory=Default"];
  */
 export async function getInstalledExePath(): Promise<string | null> {
   for (const key of EMBIODY_APP_PATHS_KEYS) {
-    let exePath: string | undefined;
-    try {
-      const { stdout } = await execFileAsync("reg", ["query", key, "/ve"]);
-      exePath = stdout.match(/REG_SZ\s+(.+)/)?.[1].replace(/"/g, "").trim();
-    } catch {
-      continue; // No such key.
-    }
+    const exePath = readRegistryString(key)?.replace(/"/g, "").trim();
     if (!exePath) continue;
     if (existsSync(exePath)) return exePath;
     // An update made while the browser was open moves new_embiody.exe over embiody.exe as it
@@ -124,8 +146,8 @@ export async function resolveLatestInstallerUrl(): Promise<string> {
     throw new Error(`Could not read the releases page: HTTP ${resp.status}`);
   }
   const html = await resp.text();
-  // The release page serialises the Overview body into JSON ("body":"latest=<url>..."), so match loosely for the .exe URL.
-  const match = html.match(/latest=(https?:\/\/[^\s"'<>=]+\.exe)/);
+  // The release page serialises the Overview body into JSON ("body":"latest=<url>..."), so match loosely for the installer URL.
+  const match = html.match(/latest=(https?:\/\/[^\s"'<>=]+\.(?:exe|dmg))/);
   if (!match) {
     throw new Error("Could not find a latest= download URL on the releases page");
   }
@@ -201,8 +223,9 @@ async function fetchBytes(
 /** Report a download from source in the install status; returns the progress callback. */
 function trackDownload(source: "GitHub" | "cnb"): OnProgress {
   const startedAt = Date.now();
+  const pace = paceMeter(startedAt);
   const report: OnProgress = (received, total) =>
-    setInstallStatus({ phase: "downloading", source, received, total, startedAt });
+    setInstallStatus({ phase: "downloading", source, received, total, startedAt, pace: pace(received) });
   report(0, null);
   return report;
 }
@@ -244,6 +267,17 @@ async function downloadVerified(
   }
 }
 
+/** An error and what caused it: a failed download says only "fetch failed", its cause says why. */
+export function withCauses(error: unknown): string {
+  const parts: string[] = [];
+  for (let e: unknown = error, n = 0; e !== undefined && e !== null && n < 4; e = (e as { cause?: unknown }).cause, n++) {
+    const m = e instanceof Error ? e.message : String(e);
+    if (m && !parts.includes(m)) parts.push(m);
+    if (!(e instanceof Error)) break;
+  }
+  return parts.join(": ");
+}
+
 /** Who signs the Embiody installer; anything else is not run. */
 export const EMBIODY_SIGNER = "SELECTIOUS PTY LTD";
 
@@ -253,19 +287,18 @@ export const EMBIODY_SIGNER = "SELECTIOUS PTY LTD";
  * must be EMBIODY_SIGNER.
  */
 export async function verifyInstallerSignature(file: string): Promise<void> {
-  const windows = process.env.SystemRoot;
-  if (!windows) throw new Error("The installer was not run: SystemRoot is not set, so its signature could not be checked");
-  const powershell = path.join(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  if (!process.env.SystemRoot) throw new Error("The installer was not run: SystemRoot is not set, so its signature could not be checked");
+  const ps = windowsPowerShell({ BROWSERDO_INSTALLER: file });
   let stdout: string;
   try {
     // The path goes in through the environment, so no quoting of it reaches PowerShell.
     ({ stdout } = await execFileAsync(
-      powershell,
+      ps.exe,
       [
         "-NoProfile", "-NonInteractive", "-Command",
         "$s = Get-AuthenticodeSignature -LiteralPath $env:BROWSERDO_INSTALLER; $s.Status; $s.SignerCertificate.Subject",
       ],
-      { windowsHide: true, timeout: 60_000, env: { ...process.env, BROWSERDO_INSTALLER: file } },
+      { windowsHide: true, timeout: 60_000, env: ps.env },
     ));
   } catch (error) {
     throw new Error(`The installer was not run: its signature could not be checked (${error instanceof Error ? error.message : String(error)})`);
@@ -273,6 +306,20 @@ export async function verifyInstallerSignature(file: string): Promise<void> {
   const problem = signatureProblem(stdout);
   if (problem) throw new Error(`The installer was not run: ${problem}`);
   await appendDebugLog("embiody_browser", "installer signature verified", { signer: EMBIODY_SIGNER });
+}
+
+/** What a Mac installer must meet: signed by a certificate Apple issued to EMBIODY_MAC_TEAM_ID. */
+export const MAC_SIGNER_REQUIREMENT = `anchor apple generic and certificate leaf[subject.OU] = "${EMBIODY_MAC_TEAM_ID}"`;
+
+/** As verifyInstallerSignature, for the Mac dmg: codesign checks it is whole and meets MAC_SIGNER_REQUIREMENT. */
+export async function verifyDmgSignature(file: string): Promise<void> {
+  try {
+    await execFileAsync("codesign", ["--verify", "--strict", `-R=${MAC_SIGNER_REQUIREMENT}`, file], { timeout: 60_000 });
+  } catch (error) {
+    const said = String((error as { stderr?: string }).stderr ?? "").trim() || (error instanceof Error ? error.message : String(error));
+    throw new Error(`The installer was not opened: it is not signed by Embiody's Apple team ${EMBIODY_MAC_TEAM_ID} (${said})`);
+  }
+  await appendDebugLog("embiody_browser", "installer signature verified", { team: EMBIODY_MAC_TEAM_ID });
 }
 
 /** Read Get-AuthenticodeSignature's status and subject lines; null when the signature is good. */
@@ -292,7 +339,7 @@ export function signatureProblem(stdout: string): string | null {
 export async function downloadInstaller(
   dest: string,
   limits: DownloadLimits = DOWNLOAD_LIMITS,
-  verify: (file: string) => Promise<void> = verifyInstallerSignature,
+  verify: (file: string) => Promise<void> = browserSystem() === "mac" ? verifyDmgSignature : verifyInstallerSignature,
 ): Promise<"github" | "cnb"> {
   let githubError: unknown;
   try {
@@ -315,6 +362,57 @@ export async function downloadInstaller(
       `Downloading the installer failed. GitHub: ${String(githubError)}; cnb: ${String(err)}`,
     );
   }
+}
+
+/**
+ * Install Embiody.app from the dmg as dragging it to Applications would: into /Applications, or
+ * ~/Applications for an account that cannot write there. A copy not made by the Finder keeps the
+ * download's quarantine mark, and macOS would then run the app from a temporary place where it does
+ * not know where it is installed and sets up no updater (docs: packaging "G. Mac"): the mark is
+ * left behind, as the Finder does; the signature was checked before.
+ */
+export async function installFromDmg(dmg: string, dirs: string[] = macAppDirs()): Promise<void> {
+  const mount = await mkdtemp(path.join(os.tmpdir(), "embiody-dmg-"));
+  await execFileAsync("hdiutil", ["attach", dmg, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount], { timeout: 120_000 });
+  try {
+    let dir = dirs[0];
+    try {
+      await access(dir, constants.W_OK);
+    } catch {
+      dir = dirs[1];
+      await mkdir(dir, { recursive: true });
+    }
+    const app = path.join(dir, "Embiody.app");
+    // Copied under another name and renamed whole: a copy cut short must not pass for an installed browser.
+    const partial = path.join(dir, `.Embiody.app.browserdo-${process.pid}`);
+    // An Embiody.app without its program (installedMacExe passed it by) is moved aside, and back if this fails.
+    const old = path.join(dir, `.Embiody.app.old-${process.pid}`);
+    let movedOld = false;
+    try {
+      // --noqtn: without the quarantine mark (xattr -dr cannot take it off the read-only files);
+      // every other attribute comes along, the channel the updater reads (com.apple.application-instance) included.
+      await execFileAsync("ditto", ["--noqtn", path.join(mount, "Embiody.app"), partial], { timeout: INSTALL_TIMEOUT_MS });
+      if (existsSync(app)) {
+        await rename(app, old);
+        movedOld = true;
+      }
+      await rename(partial, app);
+    } catch (error) {
+      await rm(partial, { recursive: true, force: true }).catch(() => {});
+      if (movedOld) await rename(old, app).catch(() => {});
+      throw error;
+    }
+    if (movedOld) await rm(old, { recursive: true, force: true }).catch(() => {});
+    await appendDebugLog("embiody_browser", "copied Embiody.app", { app });
+  } finally {
+    await execFileAsync("hdiutil", ["detach", mount, "-force"], { timeout: 60_000 }).catch(() => {});
+    await rm(mount, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/** The installed browser's program: App Paths on Windows, Applications on a Mac. */
+export async function installedExe(): Promise<string | null> {
+  return browserSystem() === "mac" ? installedMacExe() : getInstalledExePath();
 }
 
 /**
@@ -360,17 +458,16 @@ const INSTALL_TIMEOUT_MS = 20 * 60_000;
  * every start goes this way.
  */
 async function startOutsideContainer(commandLine: string): Promise<number> {
-  const root = process.env.SystemRoot;
-  const powershell = root ? path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+  const ps = windowsPowerShell({ BROWSERDO_COMMAND_LINE: commandLine });
   // The command line goes in through the environment, so it needs no quoting for PowerShell.
   const script =
     "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create " +
     "-Arguments @{ CommandLine = $env:BROWSERDO_COMMAND_LINE }; " +
     '"$($r.ReturnValue) $($r.ProcessId)"';
   const { stdout } = await execFileAsync(
-    powershell,
+    ps.exe,
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
-    { windowsHide: true, timeout: 60_000, env: { ...process.env, BROWSERDO_COMMAND_LINE: commandLine } },
+    { windowsHide: true, timeout: 60_000, env: ps.env },
   );
   const [returnValue, pid] = stdout.trim().split(" ").map(Number);
   if (returnValue !== 0 || !pid) {
@@ -420,13 +517,12 @@ export const FILE_IN_USE = 75900;
 
 /** Run a PowerShell script and return what it prints, as UTF-8 so that any language comes through. */
 async function powershell(script: string): Promise<string> {
-  const root = process.env.SystemRoot;
-  const exe = root ? path.join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "powershell.exe";
+  const ps = windowsPowerShell();
   const full = `[Console]::OutputEncoding = [Text.Encoding]::UTF8; ${script}`;
   const { stdout } = await execFileAsync(
-    exe,
+    ps.exe,
     ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(full, "utf16le").toString("base64")],
-    { windowsHide: true, timeout: 60_000 },
+    { windowsHide: true, timeout: 60_000, env: ps.env },
   );
   return stdout;
 }
@@ -487,14 +583,12 @@ function fileInUseError(said: string): Error {
 /** Poll the registry until the install is detected or we time out; returns the exe path or null. */
 async function waitForInstall(timeoutMs: number, installedExe: () => Promise<string | null>): Promise<string | null> {
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
+  for (;;) {
     const exePath = await installedExe();
-    if (exePath) {
-      return exePath;
-    }
+    if (exePath) return exePath;
+    if (Date.now() >= deadline) return null;
     await sleep(2_000);
   }
-  return null;
 }
 
 /**
@@ -507,7 +601,7 @@ async function installEmbiody(): Promise<string> {
     const lock = await acquireInstallLock(() => JSON.stringify(getInstallStatus()));
     if (lock) {
       try {
-        return (await getInstalledExePath()) ?? (await downloadAndInstall());
+        return (await installedExe()) ?? (await downloadAndInstall());
       } finally {
         lock.release();
       }
@@ -518,7 +612,7 @@ async function installEmbiody(): Promise<string> {
     }
     setInstallStatus(holderProgress(await readInstallLock()));
     await sleep(2_000);
-    const exePath = await getInstalledExePath();
+    const exePath = await installedExe();
     if (exePath) {
       await appendDebugLog("embiody_browser", "installed by another BrowserDo", { exePath });
       noteInstalled();
@@ -549,20 +643,30 @@ export interface InstallSteps {
   registerMs: number;
 }
 
-const INSTALL_STEPS: InstallSteps = {
-  download: (dest) => downloadInstaller(dest),
-  run: runInstaller,
-  clearResult: clearInstallResult,
-  readFileInUse,
-  installedExe: getInstalledExePath,
-  registerMs: 120_000,
-};
+const INSTALL_STEPS: InstallSteps = browserSystem() === "mac"
+  ? {
+      download: (dest) => downloadInstaller(dest),
+      run: (dmg) => installFromDmg(dmg),
+      // No installer record on a Mac: what the copy did not do, it threw.
+      clearResult: async () => false,
+      readFileInUse: async () => null,
+      installedExe: async () => installedMacExe(),
+      registerMs: 0,
+    }
+  : {
+      download: (dest) => downloadInstaller(dest),
+      run: runInstaller,
+      clearResult: clearInstallResult,
+      readFileInUse,
+      installedExe: getInstalledExePath,
+      registerMs: 120_000,
+    };
 
 /** Download and silently install Embiody, returning the exe path; the install status follows each step. */
 export async function downloadAndInstall(steps: InstallSteps = INSTALL_STEPS): Promise<string> {
   const installerPath = path.join(
     os.tmpdir(),
-    `embiody_installer_${Date.now()}.exe`,
+    `embiody_installer_${Date.now()}${path.extname(EMBIODY_INSTALLER_NAME)}`,
   );
   let exePath: string | null;
   try {
@@ -586,10 +690,12 @@ export async function downloadAndInstall(steps: InstallSteps = INSTALL_STEPS): P
     exePath = await waitForInstall(steps.registerMs, steps.installedExe);
     if (!exePath) {
       const late = cleared ? await steps.readFileInUse() : null;
-      throw late ? fileInUseError(late) : new Error("Embiody is still not in the registry after installing");
+      throw late ? fileInUseError(late) : new Error(
+        browserSystem() === "mac" ? "Embiody.app is not in Applications after installing" : "Embiody is still not in the registry after installing",
+      );
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = withCauses(error);
     setInstallStatus({ phase: "failed", error: message });
     await appendDebugLog("embiody_browser", "install failed", { error: message });
     throw error;
@@ -605,6 +711,22 @@ export async function downloadAndInstall(steps: InstallSteps = INSTALL_STEPS): P
  * a crash left behind. DevToolsActivePort (port only) covers the moments before the browser
  * writes EmbiodyAgentPort (up to 10 s after start) and builds that do not write it.
  */
+export const CONNECTIONS_OFF_MESSAGE =
+  "The person turned off AI agent connections on the browser's chrome://dashboard page. Ask them to " +
+  'turn "Let AI agents connect to the browser" back on there, then try again.';
+
+/**
+ * Whether the person turned agent connections off in chrome://dashboard: the browser then writes
+ * "disabled" as EmbiodyAgentPort's first line and opens no port, even when started again.
+ */
+export function connectionsTurnedOff(dir: string = EMBIODY_USER_DATA_DIR): boolean {
+  try {
+    return readFileSync(path.join(dir, "EmbiodyAgentPort"), "utf8").split(/\r?\n/)[0]?.trim() === "disabled";
+  } catch {
+    return false;
+  }
+}
+
 export function readExistingPort(dir: string = EMBIODY_USER_DATA_DIR): number | null {
   const agent = readPortFile(path.join(dir, "EmbiodyAgentPort"));
   if (agent) {
@@ -653,7 +775,19 @@ async function isPortAlive(port: number): Promise<boolean> {
  * BrowserDo finds it through its port file, not as its child.
  */
 async function launchExe(exePath: string): Promise<void> {
-  const args = SHARED_PROFILE ? SHARED_LAUNCH_ARGS : buildLaunchArgs();
+  const args = SHARED_PROFILE ? sharedLaunchArgs() : buildLaunchArgs();
+  // No app container and no console group to leave on a Mac: a detached child is enough, and,
+  // with no container to break the updater in, it starts as the Windows path does, updater and all.
+  if (process.platform !== "win32") {
+    const child = spawn(exePath, args, { stdio: "ignore", detached: true });
+    // A program that cannot start emits "error", which would otherwise end BrowserDo.
+    await new Promise<void>((resolve, reject) => {
+      child.once("spawn", resolve);
+      child.once("error", reject);
+    });
+    child.unref();
+    return;
+  }
   try {
     await startOutsideContainer([exePath, ...args].map(quoteArg).join(" "));
     return;
@@ -680,6 +814,7 @@ async function launchExe(exePath: string): Promise<void> {
 async function waitForPort(timeoutMs: number): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (connectionsTurnedOff()) throw new Error(CONNECTIONS_OFF_MESSAGE);
     const port = readExistingPort();
     if (port && (await isPortAlive(port))) {
       return port;
@@ -721,6 +856,13 @@ export async function resetUserDataDir(): Promise<void> {
     );
   }
 
+  // Only a browser's own folder is emptied: a userDataDir pointing at any other folder would lose it.
+  if (existsSync(EMBIODY_USER_DATA_DIR) && readdirSync(EMBIODY_USER_DATA_DIR).length && !existsSync(path.join(EMBIODY_USER_DATA_DIR, "Local State"))) {
+    throw new Error(
+      `browser.resetProfile is on, but ${EMBIODY_USER_DATA_DIR} is not a browser profile (it has no "Local State"), ` +
+        `so it was not emptied. Point browser.userDataDir at a folder of its own.`,
+    );
+  }
   await rm(EMBIODY_USER_DATA_DIR, { recursive: true, force: true });
   if (EMBIODY_PROFILE_BASELINE) {
     if (!existsSync(EMBIODY_PROFILE_BASELINE)) {
@@ -737,9 +879,9 @@ export async function resetUserDataDir(): Promise<void> {
   });
 }
 
-/** Whether there is a browser to start without installing one: a configured exe, or an installed Embiody. */
-export async function isEmbiodyInstalled(): Promise<boolean> {
-  return Boolean(process.env.EMBIODY_EXE_PATH?.trim()) || (await getInstalledExePath()) !== null;
+/** Whether BrowserDo would install the browser now: none configured or installed, and none the person removed. */
+export async function willInstall(): Promise<boolean> {
+  return !process.env.EMBIODY_EXE_PATH?.trim() && !(await installedExe()) && (await readInstallation()).state === "never";
 }
 
 let installing: Promise<string> | null = null;
@@ -779,24 +921,55 @@ async function findOrInstall(): Promise<string> {
     if (!existsSync(customExePath)) {
       throw new Error(`The configured browser.exePath does not exist: ${customExePath}`);
     }
+    if (/\.app\/?$/i.test(customExePath)) {
+      throw new Error(
+        `The configured browser.exePath is an app bundle; name the program inside it: ${customExePath.replace(/\/?$/, "")}/Contents/MacOS/Embiody`,
+      );
+    }
     exePath = customExePath;
     await appendDebugLog("embiody_browser", "using custom exe path", { exePath });
-  } else if (process.platform !== "win32") {
-    // The browser is Windows only: downloading its installer here would be wasted.
+  } else if (chosenBrowser()) {
+    // The one the person clicked Connect in; chosenBrowser checked it is there.
+    exePath = chosenBrowser()!.exe;
+  } else if (!browserSystem()) {
+    // No build of the browser runs here: downloading an installer would be wasted.
     setInstallStatus({ phase: "unsupported" });
-    throw new Error("BrowserDo needs Windows 10 or 11");
+    throw new Error(installProgress()!);
   } else {
-    exePath = (await getInstalledExePath()) ?? (await installEmbiody());
+    exePath = (await installedExe()) ?? (await recordedExe()) ?? (await installEmbiody());
   }
   // There is a browser now, whether just installed, installed by hand after a failed try, or configured.
   setInstallStatus({ phase: "idle" });
   return exePath;
 }
 
-// After a failed install, a browser installed by hand ends the failure.
+/** The program of the browser the record names: the record's embiody.exe, or the program in its .app, if it is there. */
+export async function recordedExe(): Promise<string | null> {
+  const app = await recordedApp();
+  if (!app || browserSystem() !== "mac") return app;
+  const exe = path.join(app, MAC_EXE);
+  return existsSync(exe) ? exe : null;
+}
+
+/** Where the browser's own record says it is, or null with no record; throws when the person removed it. */
+async function recordedApp(): Promise<string | null> {
+  const record = await readInstallation();
+  if (record.state === "present") return record.app;
+  if (record.state === "removed" && !reinstallApproved()) {
+    setInstallStatus(record.declined ? { phase: "declined" } : { phase: "removed", app: record.app });
+    throw new Error(installProgress()!);
+  }
+  return null;
+}
+
+// After a failed install, or while the browser is removed, a browser installed by hand ends it.
 onInstallRecheck(async () => {
-  if (await getInstalledExePath().catch(() => null)) setInstallStatus({ phase: "idle" });
+  if ((await installedExe().catch(() => null)) || (await readInstallation()).state === "present") {
+    setInstallStatus({ phase: "idle" });
+  }
 });
+
+onReinstall(() => void ensureEmbiodyInstalled().catch(() => {}));
 
 /**
  * What the MCP server does at startup: install Embiody if it is missing, and return the port of
@@ -828,6 +1001,8 @@ export function ensureEmbiodyBrowser(): Promise<number> {
 async function startEmbiodyBrowser(): Promise<number> {
   await resetUserDataDir();
   const exePath = await ensureEmbiodyInstalled();
+  // Starting the exe again would only open a window in the person's browser.
+  if (connectionsTurnedOff()) throw new Error(CONNECTIONS_OFF_MESSAGE);
 
   const existingPort = readExistingPort();
   if (existingPort && (await isPortAlive(existingPort))) {
@@ -839,18 +1014,31 @@ async function startEmbiodyBrowser(): Promise<number> {
     return existingPort;
   }
 
-  await appendDebugLog("embiody_browser", "launching Embiody exe", {
-    exePath,
-    userDataDir: EMBIODY_USER_DATA_DIR,
-  });
-  await launchExe(exePath);
-  const port = await waitForPort(30_000);
-  await appendDebugLog("embiody_browser", "Embiody ready", {
-    port,
-    exePath,
-    version: await readBrowserVersion(port),
-  });
-  return port;
+  // Another BrowserDo starting this browser: wait for it rather than start it twice.
+  const lock = await acquireInstallLock(() => "", launchLockPipe(EMBIODY_USER_DATA_DIR));
+  if (!lock) return waitForPort(30_000);
+  try {
+    // Its port file is there and its process alive, but it does not answer yet: still starting, or
+    // busy. Started again, it would only open another window in it.
+    if (readExistingPort()) {
+      const port = await waitForPort(15_000).catch(() => null);
+      if (port) return port;
+    }
+    await appendDebugLog("embiody_browser", "launching Embiody exe", {
+      exePath,
+      userDataDir: EMBIODY_USER_DATA_DIR,
+    });
+    await launchExe(exePath);
+    const port = await waitForPort(30_000);
+    await appendDebugLog("embiody_browser", "Embiody ready", {
+      port,
+      exePath,
+      version: await readBrowserVersion(port),
+    });
+    return port;
+  } finally {
+    lock.release();
+  }
 }
 
 /**
@@ -867,19 +1055,6 @@ export async function readBrowserVersion(port: number): Promise<string> {
     return String(((await resp.json()) as { Browser?: string }).Browser ?? "unknown");
   } catch {
     return "unknown";
-  }
-}
-
-/**
- * The browser build does not match the protocol this project targets.
- * It gets its own type so the entry point can print just this message: it is troubleshooting
- * guidance meant for a person, and a trail of "at ..." frames only dilutes it while telling
- * nobody anything about a configuration problem.
- */
-export class ProtocolMismatchError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ProtocolMismatchError";
   }
 }
 
@@ -910,7 +1085,7 @@ export async function assertProtocolSupported(
       throw error;
     }
     const version = port ? await readBrowserVersion(port) : "unknown";
-    throw new ProtocolMismatchError(
+    throw new Error(
       [
         "This browser build is older than the protocol this project targets",
         "(the September 2026 revision of embiody_protocol.pdl).",
@@ -930,77 +1105,6 @@ export async function assertProtocolSupported(
       ].join("\n"),
     );
   }
-}
-
-/**
- * Once CDP is connected, pick a working target (windowId/tabId) via
- * Embiody.browserGetWindowInfo.
- *
- * Selection order (not simply windows[0].tabs[0], which may be the tab a person is using):
- *   1. a tab that is already an agent tab (isAgentTab) — safest to resume or reuse
- *   2. a blank page (about:blank / newtab) — the one the exe opens, nobody is using it
- *   3. otherwise fall back to the first tab of the first window, and write that concession
- *      into the debug log
- */
-export async function discoverWorkingTarget(
-  cdp: CdpClient,
-): Promise<{
-  windowId: string;
-  tabId: string;
-  url: string;
-  /** The layout fetched while picking the target. Callers reuse it as this round's layout, saving a query. */
-  layout: WindowInfo[];
-}> {
-  const windows = await browserGetWindowInfo(cdp);
-  const candidates = windows.flatMap((win) =>
-    win.tabs
-      .filter((tab) => win.windowId && tab.tabId)
-      .map((tab) => ({ win, tab })),
-  );
-
-  if (candidates.length === 0) {
-    throw new Error(
-      `browserGetWindowInfo returned no usable window or tab: ${JSON.stringify(windows).slice(0, 500)}`,
-    );
-  }
-
-  // "Idle" means nobody is using it and it is safe to take over: blank pages and new tabs.
-  // Note this is a different question from "can it be captured" — a new tab can be
-  // (see snapshotBlockedReason).
-  const isIdle = (url: string): boolean => {
-    const u = (url ?? "").trim().toLowerCase();
-    return (
-      u === "" ||
-      u === "about:blank" ||
-      u.startsWith("chrome://newtab") ||
-      u.startsWith("chrome://new-tab-page")
-    );
-  };
-
-  const picked =
-    candidates.find(({ tab }) => tab.isAgentTab) ??
-    candidates.find(({ tab }) => isIdle(tab.url)) ??
-    candidates[0];
-
-  const reason = picked.tab.isAgentTab
-    ? "already an agent tab (isAgentTab)"
-    : isIdle(picked.tab.url)
-      ? "an idle page (blank or new tab)"
-      : "no agent tab and no blank tab; fell back to the first tab, which a person may be using";
-
-  await appendDebugLog("embiody_browser", "working window discovered", {
-    windowId: picked.win.windowId,
-    tabId: picked.tab.tabId,
-    url: picked.tab.url,
-    windowState: picked.win.windowState,
-    reason,
-  });
-  return {
-    windowId: picked.win.windowId,
-    tabId: picked.tab.tabId,
-    url: picked.tab.url,
-    layout: windows,
-  };
 }
 
 function sleep(ms: number): Promise<void> {

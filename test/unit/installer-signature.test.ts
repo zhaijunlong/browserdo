@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { EMBIODY_SIGNER, signatureProblem, verifyInstallerSignature } from "../../src/embiody-browser.js";
+import { EMBIODY_SIGNER, signatureProblem, verifyInstallerSignature, windowsPowerShell, withCauses } from "../../src/embiody-browser.js";
 
 /** Reading Get-AuthenticodeSignature's two lines: status, then the signer's subject. */
 describe("installer signature", () => {
@@ -61,5 +61,28 @@ describe("installer signature, checked by Windows", { skip: process.platform !==
     } finally {
       process.env.SystemRoot = saved;
     }
+  });
+});
+
+describe("running Windows PowerShell", () => {
+  it("drops an inherited PSModulePath, whatever its case: PowerShell 7's modules break 5.1", () => {
+    const saved = process.env.PSModulePath;
+    process.env.PSModulePath = "ps7-modules";
+    try {
+      const { env } = windowsPowerShell({ PsModulePath: "x", BROWSERDO_X: "1" });
+      assert.deepEqual(Object.keys(env).filter((k) => k.toLowerCase() === "psmodulepath"), []);
+      assert.equal(env.BROWSERDO_X, "1");
+    } finally {
+      if (saved === undefined) delete process.env.PSModulePath;
+      else process.env.PSModulePath = saved;
+    }
+  });
+});
+
+describe("an install error says its cause", () => {
+  it("joins the causes, each once", () => {
+    const e = new Error("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { cause: new Error("read ECONNRESET") }) });
+    assert.equal(withCauses(e), "fetch failed: read ECONNRESET");
+    assert.equal(withCauses("plain"), "plain");
   });
 });

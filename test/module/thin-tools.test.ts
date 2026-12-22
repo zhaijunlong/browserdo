@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
-import { describe, it, beforeEach } from "node:test";
+import { describe, it, beforeEach, after } from "node:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { FakeCdp } from "../helpers/fake-cdp.js";
-import { MAX_SNAPSHOT_TABS } from "../../src/runtime_types.js";
+import { MAX_SNAPSHOT_TABS } from "../../src/browser_types.js";
 import { happyRoutes, navReply, snapshotReply, snapshotTabFailure, windowInfoReply, windowInfo, tabInfo } from "../helpers/fixtures.js";
-import { BATCHABLE, NOT_BATCHABLE, pageSlice, registerThinBrowserTools } from "../../src/tools/thin.js";
-import { parseToolSet } from "../../src/tool_set.js";
+import { BATCHABLE, NOT_BATCHABLE, pageSlice, readPageShare, registerThinBrowserTools } from "../../src/tools/thin.js";
 import { strictArgs } from "../../src/strict_args.js";
+import { noneUnknown, withUnknownValues } from "../../src/unknown_values.js";
 
 /**
  * The thin tool layer.
@@ -21,10 +24,11 @@ import { strictArgs } from "../../src/strict_args.js";
  *    Only we can know what was shown.
  * 2. **Defaulting windowId/tabId.** The kernel requires both. Not defaulting them costs every
  *    host a layout lookup before it can act; defaulting them wrongly sends the action to
- *    another tab. Neither shows up as an error, only as the wrong thing happening.
+ *    another tab, the person's or another agent's. Neither shows up as an error, only as the
+ *    wrong thing happening.
  */
 
-type ToolHandler = (args: any) => Promise<any>;
+type ToolHandler = (args: any, extra?: { sessionId?: string; signal?: AbortSignal }) => Promise<any>;
 
 /** Each tool's argument shape, as registered; the handlers above are called without it. */
 const schemas = new Map<string, z.ZodRawShape>();
@@ -59,9 +63,12 @@ describe("thin tool layer", () => {
   let cdp: FakeCdp;
   let tools: Map<string, ToolHandler>;
 
-  beforeEach(() => {
+  // As in use, the agent has a tab already: a call naming none works in it.
+  beforeEach(async () => {
     cdp = new FakeCdp(happyRoutes());
     tools = registerAndCollect(cdp);
+    await tools.get("browser_select_tab")!({ windowId: "900", tabId: "1001" });
+    cdp.reset();
   });
 
   it("passes through every browser capability, with names matching the browser's own", () => {
@@ -72,6 +79,7 @@ describe("thin tool layer", () => {
       [...tools.keys()].sort(),
       [
         "browser_batch",
+        "browser_choose_files",
         "browser_click",
         "browser_close_popup_bubble",
         "browser_close_tab",
@@ -81,6 +89,8 @@ describe("thin tool layer", () => {
         "browser_go_back",
         "browser_go_forward",
         "browser_input_text",
+        "browser_list_downloads",
+        "browser_list_files",
         "browser_minimize",
         "browser_move",
         "browser_navigate",
@@ -108,6 +118,150 @@ describe("thin tool layer", () => {
   it("the snapshot reports the tab's title", async () => {
     const shot = await tools.get("browser_take_snapshot")!({ includeImage: false });
     assert.match(textOf(shot), /^title: Example Domain$/m);
+  });
+
+  // "Clear popups blocking this tab first" would have the model dismiss the chooser it should answer.
+  it("a file chooser has a line of its own, not among the popups blocking the tab", async () => {
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, {
+      popups: [
+        { type: "fileChooser", mode: "multiple", accept: ["image/*", ".pdf"], availableActions: ["dismiss"] },
+        { type: "permission", message: "Know your location", availableActions: ["allow", "dismiss"] },
+      ],
+    }));
+    const text = textOf(await tools.get("browser_take_snapshot")!({}));
+    assert.match(text, /^file chooser open \(mode multiple\): .*\["image\/\*",".pdf"\].*browser_choose_files/m);
+    assert.match(text, /^popups blocking this tab: \[\{"type":"permission"/m);
+    assert.doesNotMatch(text, /blocking.*fileChooser/);
+  });
+
+  // A picker is read in the snapshot and clicked by number; "clear popups blocking this tab" would have it closed.
+  it("a picker has a line of its own, its items follow the page, and their numbers are taken", async () => {
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, {
+      popups: [{ type: "picker", control: "select", availableActions: ["dismiss"] }],
+      annotatedContent: JSON.stringify({
+        children: [{ node_name: "SELECT", emsn: "6", value: "alpha" }],
+        picker: { opener_emsn: 6, bbox: [0, 30, 100, 50], children: [
+          { node_name: "OPTION", emsn: "11", selected: true, text_runs: [{ text: "alpha" }] },
+          { node_name: "OPTION", emsn: "12", text_runs: [{ text: "beta" }] },
+        ] },
+      }),
+    }));
+    const text = textOf(await tools.get("browser_take_snapshot")!({}));
+    assert.match(text, /^picker open \(select\): .*Click one by number.*Escape closes it; a choice made with arrow keys stays\./m);
+    assert.doesNotMatch(text, /blocking/);
+    assert.match(text, /^6 SELECT ="alpha"\npicker opened by 6:\n\t11 OPTION "alpha" selected\n\t12 OPTION "beta"$/m);
+    const snapshotId = /snapshotId: (\S+)/.exec(text)![1];
+    const result = await tools.get("browser_click")!({ snapshotId, emsn: 12 });
+    assert.equal(result.isError, false, textOf(result));
+    assert.equal(cdp.lastCall("Embiody.browserClick").params.emsn, 12);
+  });
+
+  it("beside a popup that does block, only that one is said as blocking; in json the picker line points at the field", async () => {
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, {
+      popups: [
+        { type: "picker", control: "date", availableActions: ["dismiss"] },
+        { type: "permission", message: "Know your location", availableActions: ["allow", "dismiss"] },
+      ],
+    }));
+    const text = textOf(await tools.get("browser_take_snapshot")!({}));
+    assert.match(text, /^popups blocking this tab: \[\{"type":"permission"[^\n]*\]$/m);
+    assert.doesNotMatch(text, /blocking.*picker/);
+    const json = textOf(await tools.get("browser_take_snapshot")!({ format: "json" }));
+    assert.match(json, /^picker open \(date\): .*listed in annotatedContent's picker.*the first Escape puts it back and a second closes it/m);
+  });
+
+  it("a save chooser names the file offered and says the page can change it; new downloads get a line", async () => {
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, {
+      popups: [{ type: "fileChooser", mode: "save", suggestedName: "a.excalidraw", accept: [".excalidraw"], pageCanWrite: true, availableActions: ["dismiss"] }],
+      downloads: [{ id: "7", fileName: "report.pdf" }],
+    }));
+    const text = textOf(await tools.get("browser_take_snapshot")!({}));
+    assert.match(text, /^file chooser open \(mode save\): .*"a\.excalidraw".*not a copy.*shorter than 248/m);
+    assert.match(text, /^downloads started since the last snapshot: "report\.pdf" \(id 7\)/m);
+  });
+
+  it("popups of the window and the whole browser are said with the tab's snapshot", async () => {
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => {
+      const r = snapshotReply(p);
+      r.windows[0].popups = [{ type: "menu", availableActions: ["dismiss"] }] as never[];
+      r.browserPopups = [{ type: "taskManager" }] as never[];
+      return r;
+    });
+    const text = textOf(await tools.get("browser_take_snapshot")!({}));
+    assert.match(text, /^popups on this window: \[\{"type":"menu".*browser_close_popup_bubble/m);
+    assert.match(text, /^popups over the whole browser: \[\{"type":"taskManager"/m);
+  });
+
+  it("a tab with no elements still says the popup over it and the downloads it started", async () => {
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, {
+      annotatedContent: JSON.stringify({ children: [] }),
+      popups: [{ type: "nativeDialog", title: "Sign in", availableActions: ["dismiss"] }],
+      downloads: [{ id: "7", fileName: "report.pdf" }],
+    }));
+    const text = textOf(await tools.get("browser_take_snapshot")!({}));
+    assert.match(text, /shows no elements while a popup is open\. popups blocking this tab: \[\{"type":"nativeDialog".*\. downloads started: "report\.pdf" \(id 7\)/);
+    assert.doesNotMatch(text, /snapshot it again shortly/);
+  });
+
+  // Every download has no path for a moment as it starts; only needsSaveLocation means "Save as" waits.
+  it("browser_list_downloads says which download waits for a place to save, and which the person must keep", async () => {
+    cdp.on("Embiody.browserListDownloads", () => ({
+      downloads: [
+        { id: "7", fileName: "g.bin", path: "", state: "paused", receivedBytes: 5, url: "u", startTime: "2026-11-27T18:05:14" },
+        { id: "6", fileName: "f.zip", path: "/downloads/f.zip", state: "complete", receivedBytes: 4096, totalBytes: 4096, url: "u", startTime: "2026-11-27T18:05:13" },
+        { id: "5", fileName: "e.zip", path: "", state: "needsSaveLocation", receivedBytes: 2048, url: "u", startTime: "2026-11-27T18:05:13" },
+        { id: "4", fileName: "d.zip", path: "", state: "inProgress", receivedBytes: 0, url: "u", tabId: "1001", startTime: "2026-11-27T18:05:12" },
+        { id: "3", fileName: "a.zip", path: "", state: "needsSaveLocation", receivedBytes: 10, totalBytes: 10, url: "u", tabId: "1001", startTime: "2026-11-27T18:05:11" },
+        { id: "2", fileName: "b.zip", path: "", state: "failed", receivedBytes: 0, url: "u", startTime: "2026-11-27T18:04:00" },
+        { id: "1", fileName: "c.exe", path: "/downloads/c.exe", state: "needsConfirmation", receivedBytes: 2048, url: "u", startTime: "2026-11-27T18:03:00" },
+      ],
+    }));
+    const text = textOf(await tools.get("browser_list_downloads")!({}));
+    assert.match(text, /^id 7  g\.bin  paused  5 B  2026-11-27 18:05$/m);
+    assert.match(text, /^id 6  f\.zip  done  4\.0 KB  2026-11-27 18:05  \/downloads\/f\.zip$/m);
+    assert.match(text, /^id 5  e\.zip  waiting for a place to save  2\.0 KB of unknown  .*in the snapshot of the tab it came from with/m);
+    assert.match(text, /^id 4  d\.zip  downloading  0 B of unknown  2026-11-27 18:05  place not settled yet$/m);
+    assert.match(
+      text,
+      /^id 3  a\.zip  waiting for a place to save  10 B of 10 B  2026-11-27 18:05  answer its "Save as" file chooser in the snapshot of tab 1001 with browser_choose_files; one queued behind another download's shows there once that is answered; on a person's tab the person answers it$/m,
+    );
+    assert.match(text, /^id 2  b\.zip  failed  0 B  2026-11-27 18:04  not saved$/m);
+    assert.match(text, /^id 1  c\.exe  held: .*only a person can keep or delete it.*\/downloads\/c\.exe$/m);
+  });
+
+  // The URL did what it was opened for; "failed" would send the model looking for a network error.
+  it("browser_navigate to a download says so instead of failing", async () => {
+    cdp.on("Embiody.browserNavigate", () => ({
+      windowId: "900", tabId: "1001", title: "Example Domain", url: "https://example.com/",
+      loadStatus: "failed", download: { id: "3", fileName: "big.zip" },
+    }));
+    const result = await tools.get("browser_navigate")!({ url: "https://example.com/big.zip" });
+    assert.notEqual(result.isError, true);
+    assert.match(textOf(result), /the URL is a download, not a page: "big\.zip" \(download id 3\)/);
+  });
+
+  // A newer browser's value goes on as before; the call notes it, and server.ts says so at the end of the reply.
+  it("a value this BrowserDo does not know is noted, and the call goes on", async () => {
+    const noted = async (run: () => Promise<unknown>) => {
+      const found = noneUnknown();
+      const text = textOf(await withUnknownValues(found, run));
+      return { found: [...found.values], text };
+    };
+    cdp.on("Embiody.browserNavigate", () => ({
+      windowId: "900", tabId: "1001", title: "A", url: "https://a.test/", loadStatus: "prerendered",
+    }));
+    const nav = await noted(() => tools.get("browser_navigate")!({ url: "https://a.test/", tabId: "1001" }));
+    assert.match(nav.text, /loadStatus=prerendered, which this project does not recognise/);
+    assert.deepEqual(nav.found, ['loadStatus "prerendered"']);
+
+    cdp.on("Embiody.browserGetWindowInfo", () =>
+      windowInfoReply([windowInfo({ windowId: "900", tabs: [tabInfo({ tabId: "1001" }), tabInfo({ tabId: "1002" })] })]),
+    );
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, { pageType: "app" }));
+    assert.deepEqual((await noted(() => tools.get("browser_take_snapshot")!({ tabIds: ["1001", "1002"] }))).found, ['pageType "app"']);
+
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, { pageType: "normal" }));
+    assert.deepEqual((await noted(() => tools.get("browser_take_snapshot")!({ tabId: "1001" }))).found, []);
   });
 
   // The browser's note on a PDF says what our pageType explanation says; the model gets it once.
@@ -205,6 +359,20 @@ describe("thin tool layer", () => {
     });
   });
 
+  it("says what the page alert()ed once, kept through snapshots taken for a find", async () => {
+    let n = 0;
+    cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => {
+      const r = snapshotReply(p, { snapshotId: `page-1-shot-${++n}` }) as any;
+      if (n === 2) Object.assign(r.windows[0].tabs[0], { pageAlerts: ["Saved OK"], pageAlertsDropped: 2 });
+      return r;
+    });
+    await tools.get("browser_take_snapshot")!({});
+    // The find's own snapshot gets the alert; the snapshot the batch ends with says it.
+    const res = textOf(await tools.get("browser_batch")!({ actions: [{ tool: "browser_click", args: { find: { text: "Hello" } } }] }));
+    assert.match(res, /the page said in alerts since the last look \(2 earlier ones not kept\): "Saved OK"/);
+    assert.doesNotMatch(textOf(await tools.get("browser_take_snapshot")!({})), /alerts/);
+  });
+
   describe("browser_batch", () => {
     // A new tool that is on neither list would silently be left out of batches.
     it("every tool is either batchable or excluded with a reason", () => {
@@ -230,6 +398,38 @@ describe("thin tool layer", () => {
       assert.deepEqual(cdp.callsTo("Embiody.browserClick").map((c) => c.params.emsn), [1, 2]);
       assert.equal(cdp.callsTo("Embiody.browserTakeSnapshot").length, before + 1);
       assert.match(textOf(res), /snapshotId: /);
+    });
+
+    it("the snapshot after the steps takes showLinks and includeImage, and comes with its screenshot", async () => {
+      const snapshotId = await snap();
+      const res = await tools.get("browser_batch")!({
+        snapshotId,
+        showLinks: true,
+        includeImage: true,
+        actions: [{ tool: "browser_click", args: { emsn: 1 } }],
+      });
+      assert.equal(res.isError, false, textOf(res));
+      const tab = (cdp.lastCall("Embiody.browserTakeSnapshot").params.targets as any)[0].tabs[0];
+      assert.deepEqual([tab.returnHref, tab.returnAnnotatedImage], [true, true]);
+      assert.equal(res.content.at(-1).type, "image");
+      const plain = await tools.get("browser_batch")!({ snapshotId, actions: [{ tool: "browser_click", args: { emsn: 1 } }] });
+      assert.ok(plain.content.every((c: any) => c.type === "text"));
+      const refused = await tools.get("browser_batch")!({ snapshotId, snapshot: "changes", showLinks: true, actions: [{ tool: "browser_click", args: { emsn: 1 } }] });
+      assert.equal(refused.isError, true);
+    });
+
+    it("presses keys on the latest snapshot when no step names an element", async () => {
+      let n = 0;
+      cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, { snapshotId: `page-1-shot-${++n}` }));
+      const first = await snap();
+      const latest = await snap();
+      assert.notEqual(first, latest);
+      const res = await tools.get("browser_batch")!({ actions: [{ tool: "browser_press_key", args: { keys: [{ key: "Escape" }] } }] });
+      assert.equal(res.isError, false, textOf(res));
+      assert.equal(cdp.lastCall("Embiody.browserPressKey").params.snapshotId, latest);
+      const ended = /snapshotId: (\S+)/.exec(textOf(res))![1];
+      await tools.get("browser_batch")!({ snapshotId: first, actions: [{ tool: "browser_press_key", args: { keys: [{ key: "Tab" }] } }] });
+      assert.equal(cdp.lastCall("Embiody.browserPressKey").params.snapshotId, ended, "a key press acts on the page as it is now");
     });
 
     it("takes a snapshotId given in a step's args, over the top-level one", async () => {
@@ -414,6 +614,37 @@ describe("thin tool layer", () => {
       assert.match(textOf(await wait({ forText: "speaker", gone: true, timeoutMs: 300 })), /still on the page/);
     });
 
+    it("browser_wait gone: says the text was never there rather than that it went", async () => {
+      pages = [["g1-1", [box]]];
+      assert.match(textOf(await wait({ forText: "Checkout", gone: true })), /"Checkout" is not on the page \(nor was it when the wait began\)/);
+      pages = [["g2-1", list], ["g2-2", [box]]];
+      assert.match(textOf(await wait({ forText: "speaker", gone: true })), /"speaker" is gone after/);
+    });
+
+    it("a cancelled call runs no more steps", async () => {
+      pages = [["x1-1", list]];
+      const snapshotId = /snapshotId: (\S+)/.exec(textOf(await tools.get("browser_take_snapshot")!({})))![1];
+      const stop = new AbortController();
+      cdp.on("Embiody.browserClick", () => {
+        stop.abort();
+        return { success: true };
+      });
+      const steps = [{ tool: "browser_click", args: { emsn: 4 } }, { tool: "browser_click", args: { emsn: 3 } }];
+      const res = await tools.get("browser_batch")!({ snapshotId, actions: steps }, { signal: stop.signal });
+      assert.equal(res.isError, true);
+      assert.match(textOf(res), /^1\. browser_click: .*\nCancelled before step 2: it and the later ones were not run\.$/);
+      assert.equal(cdp.callsTo("Embiody.browserClick").length, 1);
+    });
+
+    it("a download a wait saw start is said in the snapshot after", async () => {
+      let n = 0;
+      cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) =>
+        snapshotReply(p, { snapshotId: `d1-${++n}`, annotatedContent: JSON.stringify({ children: list }), ...(n === 1 ? { downloads: [{ id: "7", fileName: "report.pdf" }] } : {}) }));
+      const res = textOf(await batch({ actions: [{ tool: "browser_wait", args: { forText: "speaker" } }] }));
+      assert.match(res, /^downloads started since the last snapshot: "report\.pdf" \(id 7\)/m);
+      assert.doesNotMatch(textOf(await tools.get("browser_take_snapshot")!({})), /report\.pdf/);
+    });
+
     it("browser_wait refuses a set time and a text together, and gone or timeoutMs without a text", async () => {
       assert.match(textOf(await wait({ forText: "x", durationMs: 100 })), /durationMs is for a set time/);
       assert.match(textOf(await wait({ gone: true })), /go with forText/);
@@ -435,7 +666,7 @@ describe("thin tool layer", () => {
       const click = cdp.lastCall("Embiody.browserClick");
       assert.equal(click.params.emsn, 4);
       assert.equal(click.params.snapshotId, "f1-3");
-      assert.match(textOf(res), /3\. browser_click \(found emsn 4\): /);
+      assert.match(textOf(res), /3\. browser_click \(found emsn 4: 4 LI "Bluetooth speaker"\): /);
     });
 
     it("a find matching several fails, listing them; onFail skip goes on past it", async () => {
@@ -451,7 +682,7 @@ describe("thin tool layer", () => {
         ],
       });
       assert.equal(skip.isError, false, textOf(skip));
-      assert.match(textOf(skip), /1\. browser_click FAILED, skipped: no numbered element shows "Accept cookies"\n2\. browser_click \(found emsn 4\)/);
+      assert.match(textOf(skip), /1\. browser_click FAILED, skipped: no numbered element shows "Accept cookies"\n2\. browser_click \(found emsn 4: /);
       assert.equal(cdp.callsTo("Embiody.browserClick").length, 1);
     });
 
@@ -567,7 +798,7 @@ describe("thin tool layer", () => {
       });
       assert.equal(res.isError, false, textOf(res));
       assert.match(textOf(res), /^1\. browser_click FAILED, skipped: .*No element/m);
-      assert.match(textOf(res), /^4\. browser_click \(found emsn 3\)/m);
+      assert.match(textOf(res), /^4\. browser_click \(found emsn 3: 3 LI "Bluetooth headphones"\)/m);
       assert.match(textOf(res), /\nStopped at step 5: step 2 changed the page/);
       assert.deepEqual(cdp.callsTo("Embiody.browserClick").map((c) => c.params.emsn), [1, 4, 3]);
     });
@@ -588,6 +819,14 @@ describe("thin tool layer", () => {
 
       assert.equal(result.isError, false, textOf(result));
       assert.equal(cdp.callsTo("Embiody.browserClick").length, 1);
+    });
+
+    it("passes -1, the blank part of the page, to the browser, which judges it", async () => {
+      const shot = await tools.get("browser_take_snapshot")!({ includeImage: false });
+      const snapshotId = /snapshotId: (\S+)/.exec(textOf(shot))![1];
+      const result = await tools.get("browser_click")!({ snapshotId, emsn: -1 });
+      assert.equal(result.isError, false, textOf(result));
+      assert.equal(cdp.lastCall("Embiody.browserClick").params.emsn, -1);
     });
 
     it("refuses a number never shown, without sending a byte to the kernel", async () => {
@@ -674,6 +913,17 @@ describe("thin tool layer", () => {
       assert.equal(cdp.callsTo("Embiody.browserClick").length, 1);
     });
 
+    it("defers to the kernel when the snapshot would not parse: the model saw raw JSON, not a list", async () => {
+      cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) =>
+        snapshotReply(p, {}, () => ({ snapshotId: "raw-1", annotatedContent: '{"children":[{"emsn":"7"' })),
+      );
+      await tools.get("browser_take_snapshot")!({ includeImage: false });
+
+      await tools.get("browser_click")!({ snapshotId: "raw-1", emsn: 7 });
+
+      assert.equal(cdp.callsTo("Embiody.browserClick").length, 1);
+    });
+
     describe("across the snapshots of one page", () => {
       /** What the next snapshots of tab 1001 return: [snapshotId, the numbers shown]. */
       const shots: Array<[string, number[]]> = [];
@@ -743,33 +993,265 @@ describe("thin tool layer", () => {
   });
 
   describe("defaulting windowId/tabId", () => {
-    it("picks the foreground tab of the frontmost window", async () => {
-      cdp.on("Embiody.browserGetWindowInfo", () =>
-        windowInfoReply([
-          windowInfo({
-            windowId: "900",
-            isHidden: true,
-            tabs: [tabInfo({ tabId: "1001" })],
-          }),
-          windowInfo({
-            windowId: "901",
-            isHidden: false,
-            tabs: [
-              tabInfo({ tabId: "2001", isForeground: false }),
-              tabInfo({ tabId: "2002", isForeground: true }),
-            ],
-          }),
-        ]),
-      );
-
-      await tools.get("browser_navigate")!({ url: "https://example.com/" });
-
-      const call = cdp.lastCall("Embiody.browserNavigate");
-      assert.equal(call.params.windowId, "901", "should skip the hidden window");
-      assert.equal(call.params.tabId, "2002", "should pick the foreground tab");
+    // Each case starts as a session that has used no tab yet.
+    beforeEach(() => {
+      tools = registerAndCollect(cdp);
     });
 
-    it("uses what it was given, without second-guessing", async () => {
+    describe("the tab this session last opened or named, and no other", () => {
+      // The browser's tabs, which opening one adds to; the first is the person's, in front
+      // (a dashboard the browser opened on its first run, say). Window 900 is hidden.
+      let tabs: string[];
+      let nextId: number;
+      const call = (tool: string, args: Record<string, unknown> = {}, sessionId?: string) =>
+        tools.get(tool)!(args, sessionId ? { sessionId } : undefined);
+      beforeEach(() => {
+        tabs = ["2001"];
+        nextId = 3001;
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([
+            windowInfo({ windowId: "900", isHidden: true, tabs: [tabInfo({ tabId: "1001", isForeground: true })] }),
+            windowInfo({
+              windowId: "901",
+              tabs: tabs.map((tabId, i) => tabInfo({ tabId, isForeground: i === 0 })),
+            }),
+          ]),
+        );
+        cdp.on("Embiody.browserNewTab", () => {
+          const tabId = String(nextId++);
+          tabs.push(tabId);
+          return navReply({ windowId: "901", tabId });
+        });
+      });
+
+      it("a navigation with no tab used yet opens one in the frontmost window, leaving the tab in front alone", async () => {
+        const text = textOf(await call("browser_navigate", { url: "https://example.com/" }));
+
+        assert.equal(cdp.lastCall("Embiody.browserNewTab").params.windowId, "901", "not the hidden window");
+        assert.deepEqual(cdp.lastCall("Embiody.browserNavigate").params, { url: "https://example.com/", windowId: "901", tabId: "3001" });
+        assert.match(text, /^No tab is yours to work in yet\. Opened tab 3001 for it\./);
+      });
+
+      it("after it, a call naming no tab works in the tab opened", async () => {
+        await call("browser_navigate", { url: "https://example.com/" });
+        await call("browser_take_snapshot");
+        assert.equal((cdp.lastCall("Embiody.browserTakeSnapshot").params.targets as any)[0].tabs[0].tabId, "3001");
+      });
+
+      it("anything but a navigation with no tab used yet is refused, sending the browser nothing", async () => {
+        for (const tool of ["browser_take_snapshot", "browser_reload", "browser_close_tab"]) {
+          const result = await call(tool);
+          assert.equal(result.isError, true, tool);
+          assert.match(textOf(result), /No tab is yours to work in yet\. Pass the tabId.*browser_navigate/);
+        }
+        assert.deepEqual(new Set(cdp.methodSequence()), new Set(["Embiody.browserGetWindowInfo"]));
+      });
+
+      it("works in the tab last opened with browser_new_tab or named, not the first one", async () => {
+        await call("browser_navigate", { url: "https://a.example/" });
+        await call("browser_new_tab", {});
+        await call("browser_reload");
+        assert.equal(cdp.lastCall("Embiody.browserReload").params.tabId, "3002");
+        await call("browser_go_back", { tabId: "3001" });
+        await call("browser_reload");
+        assert.equal(cdp.lastCall("Embiody.browserReload").params.tabId, "3001");
+      });
+
+      it("once the tab last worked in is closed, goes back to no older tab: a navigation opens another, the rest refuse naming the others", async () => {
+        await call("browser_navigate", { url: "https://a.example/" });
+        await call("browser_new_tab", {});
+        tabs = tabs.filter((t) => t !== "3002");
+
+        const refused = await call("browser_reload");
+        assert.equal(refused.isError, true);
+        assert.match(textOf(refused), /Tab 3002, the one you last worked in, is closed\. Your tabs still open: 3001 /);
+        assert.equal(cdp.callsTo("Embiody.browserReload").length, 0);
+
+        const text = textOf(await call("browser_navigate", { url: "https://b.example/" }));
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.tabId, "3003");
+        assert.match(text, /^Tab 3002, the one you last worked in, is closed\. Your tabs still open: 3001 .*Opened tab 3003 for it\./);
+      });
+
+      it("a batch that starts with a navigation opens a tab as browser_navigate does; one that does not is refused", async () => {
+        const refused = await call("browser_batch", { actions: [{ tool: "browser_reload" }], snapshot: "none" });
+        assert.equal(refused.isError, true);
+
+        const result = await call("browser_batch", {
+          actions: [{ tool: "browser_navigate", args: { url: "https://example.com/" } }],
+          snapshot: "none",
+        });
+        assert.match(textOf(result), /^No tab is yours to work in yet\. Opened tab 3001 for it\.\n1\. browser_navigate/);
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.tabId, "3001");
+      });
+
+      it("each SSE session keeps its own: one's tab is not the other's", async () => {
+        await call("browser_navigate", { url: "https://a.example/" }, "s1");
+        await call("browser_navigate", { url: "https://b.example/" }, "s2");
+        assert.deepEqual(cdp.callsTo("Embiody.browserNavigate").map((c) => c.params.tabId), ["3001", "3002"]);
+        await call("browser_reload", {}, "s1");
+        assert.equal(cdp.lastCall("Embiody.browserReload").params.tabId, "3001");
+      });
+
+      it("with a windowId the tab last worked in is not in, a navigation opens a tab in that window", async () => {
+        await call("browser_navigate", { url: "https://a.example/" });
+        await call("browser_navigate", { url: "https://b.example/", windowId: "900" });
+        assert.equal(cdp.lastCall("Embiody.browserNewTab").params.windowId, "900");
+      });
+    });
+
+    describe("in the profile its entry names", () => {
+      // The entry's user data folder, with the profiles' folders; "Gone" is one the browser no longer has.
+      const userDataDir = mkdtempSync(path.join(os.tmpdir(), "browserdo-profiles-"));
+      for (const profile of ["Profile 1", "Gone"]) mkdirSync(path.join(userDataDir, profile));
+      after(() => rmSync(userDataDir, { recursive: true, force: true }));
+      beforeEach(() => {
+        delete process.env.EMBIODY_BROWSER_EXE;
+        delete process.env.EMBIODY_BROWSER_USER_DATA_DIR;
+        delete process.env.EMBIODY_BROWSER_PROFILE;
+      });
+
+      it("skips other profiles' windows and incognito ones, Default with no entry naming one", async () => {
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([
+            windowInfo({ windowId: "901", profile: "Profile 1", tabs: [tabInfo({ tabId: "2001" })] }),
+            windowInfo({ windowId: "902", profile: "Default", incognito: true, tabs: [tabInfo({ tabId: "2002" })] }),
+            windowInfo({ windowId: "903", profile: "Default", tabs: [tabInfo({ tabId: "2003" })] }),
+          ]),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "903");
+      });
+
+      it("takes the profile the entry names", async () => {
+        process.env.EMBIODY_BROWSER_EXE = process.execPath;
+        process.env.EMBIODY_BROWSER_USER_DATA_DIR = userDataDir;
+        process.env.EMBIODY_BROWSER_PROFILE = "Profile 1";
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([
+            windowInfo({ windowId: "903", profile: "Default", tabs: [tabInfo({ tabId: "2003" })] }),
+            windowInfo({ windowId: "901", profile: "Profile 1", tabs: [tabInfo({ tabId: "2001" })] }),
+          ]),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "901");
+      });
+
+      it("opens a window in that profile when none of its windows is open", async () => {
+        let opened = false;
+        cdp.on("Embiody.browserNewWindow", () => {
+          opened = true;
+          return { windowId: "905", tabId: "2005", success: true };
+        });
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([
+            windowInfo({ windowId: "901", profile: "Profile 1", tabs: [tabInfo({ tabId: "2001" })] }),
+            ...(opened ? [windowInfo({ windowId: "905", profile: "Default", tabs: [tabInfo({ tabId: "2005" })] })] : []),
+          ]),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.equal(cdp.lastCall("Embiody.browserNewWindow").params.profile, "Default");
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "905");
+      });
+
+      it("opens the first window in that profile in a browser with none", async () => {
+        process.env.EMBIODY_BROWSER_EXE = process.execPath;
+        process.env.EMBIODY_BROWSER_USER_DATA_DIR = userDataDir;
+        process.env.EMBIODY_BROWSER_PROFILE = "Profile 1";
+        let opened = false;
+        cdp.on("Embiody.browserNewWindow", () => {
+          opened = true;
+          return { windowId: "905", tabId: "2005", success: true };
+        });
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply(opened ? [windowInfo({ windowId: "905", profile: "Profile 1", tabs: [tabInfo({ tabId: "2005" })] })] : []),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.deepEqual(cdp.callsTo("Embiody.browserNewWindow").map((c) => c.params.profile), ["Profile 1"]);
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.tabId, "2005", "the tab the window came with");
+        assert.equal(cdp.callsTo("Embiody.browserNewTab").length, 0);
+      });
+
+      it("opens one without a profile in a browser with no window that does not know profiles", async () => {
+        let opened = false;
+        cdp.on("Embiody.browserNewWindow", (params: Record<string, unknown>) => {
+          if (params.profile !== undefined) return new Error('unknown parameter "profile"');
+          opened = true;
+          return { windowId: "905", tabId: "2005", success: true };
+        });
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply(opened ? [windowInfo({ windowId: "905", tabs: [tabInfo({ tabId: "2005" })] })] : []),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.deepEqual(cdp.callsTo("Embiody.browserNewWindow").map((c) => c.params.profile), ["Default", undefined]);
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "905");
+      });
+
+      it("takes any window from a browser that does not say whose windows are whose", async () => {
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([windowInfo({ windowId: "901", tabs: [tabInfo({ tabId: "2001" })] })]),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "901");
+        assert.equal(cdp.callsTo("Embiody.browserNewWindow").length, 0);
+      });
+
+      it("opens browser_new_window in that profile, and where it would in a browser too old for profiles", async () => {
+        process.env.EMBIODY_BROWSER_EXE = process.execPath;
+        process.env.EMBIODY_BROWSER_USER_DATA_DIR = userDataDir;
+        process.env.EMBIODY_BROWSER_PROFILE = "Profile 1";
+        cdp.on("Embiody.browserNewWindow", () => ({ windowId: "905", tabId: "2005", success: true }));
+        await tools.get("browser_new_window")!({});
+        assert.equal(cdp.lastCall("Embiody.browserNewWindow").params.profile, "Profile 1");
+        cdp.on("Embiody.browserNewWindow", (params: Record<string, unknown>) =>
+          params.profile === undefined ? { windowId: "906", tabId: "2006", success: true } : new Error('unknown parameter "profile"'),
+        );
+        const result = await tools.get("browser_new_window")!({});
+        assert.match(result.content[0].text, /windowId=906/);
+      });
+
+      it("takes a Default window once the browser says the entry's profile is gone", async () => {
+        process.env.EMBIODY_BROWSER_EXE = process.execPath;
+        process.env.EMBIODY_BROWSER_USER_DATA_DIR = userDataDir;
+        process.env.EMBIODY_BROWSER_PROFILE = "Gone";
+        cdp.on("Embiody.browserNewWindow", () => new Error('No profile "Gone" in this browser'));
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([
+            windowInfo({ windowId: "901", profile: "Profile 1", tabs: [tabInfo({ tabId: "2001" })] }),
+            windowInfo({ windowId: "903", profile: "Default", tabs: [tabInfo({ tabId: "2003" })] }),
+          ]),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.equal(cdp.callsTo("Embiody.browserNewWindow").length, 1);
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "903");
+      });
+
+      it("opens a Default window once the browser says the entry's profile is gone and none is open, then stays there", async () => {
+        process.env.EMBIODY_BROWSER_EXE = process.execPath;
+        process.env.EMBIODY_BROWSER_USER_DATA_DIR = userDataDir;
+        process.env.EMBIODY_BROWSER_PROFILE = "Gone";
+        let opened = false;
+        cdp.on("Embiody.browserNewWindow", (params: Record<string, unknown>) => {
+          if (params.profile === "Gone") return new Error('No profile "Gone" in this browser');
+          opened = true;
+          return { windowId: "905", tabId: "2005", success: true };
+        });
+        cdp.on("Embiody.browserGetWindowInfo", () =>
+          windowInfoReply([
+            ...(opened ? [windowInfo({ windowId: "905", profile: "Default", tabs: [tabInfo({ tabId: "2005" })] })] : []),
+            windowInfo({ windowId: "901", profile: "Profile 1", tabs: [tabInfo({ tabId: "2001" })] }),
+          ]),
+        );
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        assert.deepEqual(cdp.callsTo("Embiody.browserNewWindow").map((c) => c.params.profile), ["Gone", "Default"]);
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "905");
+        await tools.get("browser_navigate")!({ url: "https://example.com/" });
+        await tools.get("browser_new_window")!({});
+        assert.deepEqual(cdp.callsTo("Embiody.browserNewWindow").map((c) => c.params.profile), ["Gone", "Default", "Default"]);
+        assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "905");
+      });
+    });
+
+    it("uses the window and tab it was given", async () => {
       cdp.on("Embiody.browserGetWindowInfo", () =>
         windowInfoReply([
           windowInfo({ windowId: "900", tabs: [tabInfo({ tabId: "1001" })] }),
@@ -785,11 +1267,26 @@ describe("thin tool layer", () => {
       const call = cdp.lastCall("Embiody.browserNavigate");
       assert.equal(call.params.windowId, "900");
       assert.equal(call.params.tabId, "1001");
-      assert.equal(
-        cdp.callsTo("Embiody.browserGetWindowInfo").length,
-        0,
-        "with both supplied there is no reason to look the layout up",
+    });
+
+    it("reloads a page reached by a form only when asked to send it again", async () => {
+      cdp.on("Embiody.browserGetWindowInfo", () => windowInfoReply([windowInfo({ windowId: "900", tabs: [tabInfo({ tabId: "1001" })] })]));
+      await tools.get("browser_reload")!({ tabId: "1001" });
+      assert.equal(cdp.lastCall("Embiody.browserReload").params.resubmitForm, false);
+      await tools.get("browser_reload")!({ tabId: "1001", resubmitForm: true });
+      assert.equal(cdp.lastCall("Embiody.browserReload").params.resubmitForm, true);
+    });
+
+    it("follows a tab the person dragged into another window, and says so", async () => {
+      cdp.on("Embiody.browserGetWindowInfo", () =>
+        windowInfoReply([
+          windowInfo({ windowId: "900", tabs: [tabInfo({ tabId: "1002" })] }),
+          windowInfo({ windowId: "901", tabs: [tabInfo({ tabId: "1001" })] }),
+        ]),
       );
+      const text = textOf(await tools.get("browser_navigate")!({ url: "https://example.com/", windowId: "900", tabId: "1001" }));
+      assert.equal(cdp.lastCall("Embiody.browserNavigate").params.windowId, "901");
+      assert.match(text, /Tab 1001 is in window 901 now, not 900\./);
     });
 
     it("says so when a named window does not exist, instead of falling back", async () => {
@@ -899,14 +1396,69 @@ describe("thin tool layer", () => {
       for (const c of cdp.callsTo("Embiody.browserNewTab")) assert.equal(c.params.foreground, false);
       const shot = cdp.lastCall("Embiody.browserTakeSnapshot").params as any;
       assert.deepEqual(shot.targets[0].tabs.map((t: any) => [t.tabId, t.longSnapshot, t.returnAnnotatedImage, t.returnHref]), [
-        ["2001", true, false, true],
-        ["2002", true, false, true],
+        ["2001", true, false, undefined],
+        ["2002", true, false, undefined],
       ]);
       assert.ok(shot.targets[0].tabs[0].longBottomRight.y >= 1_000_000, "the whole page, not 8000px each way");
       // No numbers, and an element with nothing to say (the svg) is left out.
       assert.match(text, /=== 1\/2 https:\/\/a\.example\/\n\nA "Hello"$/m);
       assert.doesNotMatch(text, /svg|^\d+ /m);
       assert.deepEqual(cdp.callsTo("Embiody.browserCloseTab").map((c) => c.params.tabId).sort(), ["2001", "2002"]);
+    });
+
+    it("reads a tab already open as it stands, with a URL, and leaves the tab open", async () => {
+      openTabsInOrder();
+      const result = await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], tabIds: ["1001", "4040"] });
+      const text = textOf(result);
+      assert.equal(result.isError, false, text);
+      assert.match(text, /^Read 2 of 3 pages; the tabs opened for urls are closed again\./);
+      assert.match(text, /=== 2\/3 tab 1001 https:\/\/example\.com\/\n/);
+      assert.match(text, /=== 3\/3 tab 4040\nnot read: tab 4040 does not exist/);
+      assert.equal(cdp.callsTo("Embiody.browserNewTab").length, 1);
+      assert.deepEqual(cdp.callsTo("Embiody.browserCloseTab").map((c) => c.params.tabId), ["2001"]);
+      const shot = cdp.lastCall("Embiody.browserTakeSnapshot").params as any;
+      assert.deepEqual(shot.targets.flatMap((w: any) => w.tabs.map((t: any) => [t.tabId, t.longSnapshot])), [["2001", true], ["1001", true]]);
+      const none = await tools.get("browser_read_pages")!({});
+      assert.equal(none.isError, true);
+      const many = (n: number, f: (k: number) => string) => Array.from({ length: n }, (_, k) => f(k));
+      const over = await tools.get("browser_read_pages")!({ urls: many(5, (k) => `https://${k}.example/`), tabIds: many(6, String) });
+      assert.match(textOf(over), /At most 10 pages/);
+      // Tabs only: nothing opened, nothing closed.
+      cdp.calls.length = 0;
+      const only = textOf(await tools.get("browser_read_pages")!({ tabIds: ["1001"] }));
+      assert.match(only, /^Read 1 of 1 pages\.\n/);
+      assert.equal(cdp.callsTo("Embiody.browserNewTab").length + cdp.callsTo("Embiody.browserCloseTab").length, 0);
+    });
+
+    it("says when a page grows as it is scrolled to its end: a list of which only the start was read", async () => {
+      openTabsInOrder();
+      cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => {
+        // The read, then the look after the scroll: the first page grew, the second by less than half a screen.
+        const tab = (p.targets as any)[0].tabs[0].tabId;
+        const again = (p.targets as any)[0].tabs.length === 1;
+        const height = !again ? 2400 : tab === "2001" ? 4000 : 2700;
+        return snapshotReply(p, {
+          annotatedContent: JSON.stringify({ viewport: { height: 800 }, page: { height }, children: [{ node_name: "P", text_runs: [{ text: "item" }] }] }),
+        });
+      });
+      const text = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/", "https://b.example/"], tabIds: ["1001"] }));
+      assert.match(text, /=== 1\/3[\s\S]*grew from 2400px to 4000px[\s\S]*=== 2\/3/);
+      assert.equal(text.match(/grew from/g)!.length, 1);
+      // A tab of the person's is not scrolled.
+      assert.deepEqual(cdp.callsTo("Embiody.browserScroll").map((c) => [c.params.tabId, c.params.toY]), [["2001", 999999], ["2002", 999999]]);
+      // Reading on does not look again.
+      cdp.calls.length = 0;
+      await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], from: 10 });
+      assert.equal(cdp.callsTo("Embiody.browserScroll").length, 0);
+    });
+
+    // Seen: the tab stays blank, and the snapshot's reason told to navigate a tab already closed.
+    it("a site that sends no page in time is said to, not called a blank page", async () => {
+      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", url: "about:blank", loadStatus: "timeout" }));
+      cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) => snapshotReply(p, {}, () => snapshotTabFailure("Tab 2001 is a blank page (about:blank)")));
+      const text = textOf(await tools.get("browser_read_pages")!({ urls: ["https://slow.example/"], timeoutMs: 2000 }));
+      assert.match(text, /not read: the site sent no page within 2000 ms/);
+      assert.doesNotMatch(text, /browser_navigate/);
     });
 
     it("one page failing to open leaves the others read", async () => {
@@ -918,10 +1470,41 @@ describe("thin tool layer", () => {
       assert.match(text, /=== 1\/2 https:\/\/bad\.example\/\nnot read: .*boom/);
     });
 
+    // Its tab stays blank; "a blank page with nothing to act on" would hide that a file came down.
+    it("says an address is a download, not a page", async () => {
+      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "failed", download: { id: "9", fileName: "a.zip" } }));
+      const text = textOf(await tools.get("browser_read_pages")!({ urls: ["https://dl.example/a"] }));
+      assert.match(text, /not read: the address is a download, not a page: "a\.zip" \(download id 9\)/);
+      assert.equal(cdp.callsTo("Embiody.browserTakeSnapshot").length, 0);
+    });
+
+    it("closes the blank tab of a window it had to open, leaving nothing open", async () => {
+      cdp.on("Embiody.browserGetWindowInfo", () => windowInfoReply([]));
+      cdp.on("Embiody.browserNewWindow", () => ({ windowId: "905", tabId: "2900", success: true }));
+      openTabsInOrder();
+      await tools.get("browser_read_pages")!({ urls: ["https://a.example/"] });
+      const closed = cdp.callsTo("Embiody.browserCloseTab").map((c: { params: Record<string, unknown> }) => c.params.tabId).sort();
+      assert.deepEqual(closed, ["2001", "2900"]);
+    });
+
+    it("says an address that could not be reached is not read, with the reason from the browser's error page", async () => {
+      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "failed" }));
+      cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) =>
+        snapshotReply(p, {
+          pageType: "error",
+          annotatedContent: JSON.stringify({ children: [{ node_name: "#text", text_runs: [{ text: "DNS_PROBE_FINISHED_NXDOMAIN" }] }, { node_name: "BUTTON", emsn: "1", text_runs: [{ text: "Reload" }] }] }),
+        }),
+      );
+      const text = textOf(await tools.get("browser_read_pages")!({ urls: ["https://nowhere.example/"] }));
+      assert.match(text, /^Read 0 of 1 pages/);
+      assert.match(text, /not read: the address could not be reached\. The browser's error page says:\n.*DNS_PROBE_FINISHED_NXDOMAIN/);
+      assert.doesNotMatch(text, /Reload/);
+    });
+
     it("says a page was read before it finished loading", async () => {
-      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "firstPaint" }));
+      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "titled" }));
       const text = textOf(await tools.get("browser_read_pages")!({ urls: ["https://slow.example/"], timeoutMs: 5000 }));
-      assert.match(text, /note: read before the page finished loading \(after 5000 ms it had reached firstPaint\)/);
+      assert.match(text, /note: read before the page finished loading \(after 5000 ms it had reached titled\)/);
     });
 
     it("passes on the browser's note about a loaded page, but not over its own about an unloaded one", async () => {
@@ -933,9 +1516,9 @@ describe("thin tool layer", () => {
       });
       openTabsInOrder();
       const loaded = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/"] }));
-      assert.match(loaded, new RegExp(`^note: ${note} \\(The tab is closed now: where this says to snapshot again, read the page again\\.\\)$`, "m"));
+      assert.match(loaded, new RegExp(`^note: ${note} \\(The tab is closed now: where this says to snapshot again, read the page again; to do anything else it says in the tab, such as handing it to a person, open the address with browser_new_tab first\\.\\)$`, "m"));
 
-      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "firstPaint" }));
+      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "titled" }));
       const slow = textOf(await tools.get("browser_read_pages")!({ urls: ["https://slow.example/"] }));
       assert.equal(slow.match(/^note: /gm)?.length, 1);
       assert.match(slow, /note: read before the page finished loading/);
@@ -951,7 +1534,7 @@ describe("thin tool layer", () => {
       assert.match(loaded, /^note: This tab holds a PDF\./m);
 
       // Not loaded: our loading line replaces the browser's note, so our PDF line stays.
-      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "firstPaint" }));
+      cdp.on("Embiody.browserNewTab", () => navReply({ tabId: "2001", loadStatus: "titled" }));
       const slow = textOf(await tools.get("browser_read_pages")!({ urls: ["https://slow.example/x.pdf"] }));
       assert.match(slow, /^pageType: plugin — This is a PDF/m);
       assert.doesNotMatch(slow, /This tab holds a PDF/);
@@ -963,11 +1546,13 @@ describe("thin tool layer", () => {
       cdp.on("Embiody.browserTakeSnapshot", (p: Record<string, unknown>) =>
         snapshotReply(p, { annotatedContent: JSON.stringify({ children: lines }) }),
       );
-      const first = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], maxChars: 1000 }));
+      const plain = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], maxChars: 1000 }));
+      assert.doesNotMatch(plain, /\[\^1\]|https:\/\/x\.example/, "no addresses unless asked for");
+      const first = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], maxChars: 1000, showLinks: true }));
       const next = Number(first.match(/call again with from=(\d+)/)![1]);
       assert.ok(first.split("\n").every((l) => l.length < 200), "cut at a line break");
       assert.match(first, /"line 0 /);
-      const second = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], maxChars: 1000, from: next }));
+      const second = textOf(await tools.get("browser_read_pages")!({ urls: ["https://a.example/"], maxChars: 1000, from: next, showLinks: true }));
       assert.match(second, new RegExp(`from character ${next} of `));
       assert.doesNotMatch(second, /"line 0 /);
       // Each part lists the addresses of its own marks, and only those.
@@ -976,6 +1561,10 @@ describe("thin tool layer", () => {
       const mark = Number(second.match(/\[\^(\d+)\]/)![1]);
       assert.match(second, new RegExp(`^\\[\\^${mark}\\]: https://x\\.example/${mark - 1}$`, "m"));
       assert.doesNotMatch(second, /^\[\^1\]: /m);
+    });
+
+    it("several pages share 45000 characters by default: 15000 each for up to three, 4500 each for ten", () => {
+      assert.deepEqual([1, 3, 4, 10].map(readPageShare), [15000, 15000, 11250, 4500]);
     });
 
     it("says a page did not load, and what was read instead", async () => {
@@ -1077,17 +1666,5 @@ describe("pageSlice", () => {
     assert.deepEqual(pageSlice("abc", 10, 5), { part: "" });
     assert.deepEqual(pageSlice("abc", -3, 5), { part: "abc" });
     assert.deepEqual(pageSlice("abcdef", 1.7, 2), { part: "bc", next: 3 });
-  });
-});
-
-describe("tool set selection", () => {
-  it("accepts the three sets and falls back to all on anything else", () => {
-    assert.equal(parseToolSet("task"), "task");
-    assert.equal(parseToolSet("browser"), "browser");
-    assert.equal(parseToolSet("all"), "all");
-    assert.equal(parseToolSet("BROWSER"), "browser");
-    assert.equal(parseToolSet(undefined), "all");
-    // A typo must not silently leave the host with no tools at all.
-    assert.equal(parseToolSet("browsr"), "all");
   });
 });

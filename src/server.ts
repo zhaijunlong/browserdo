@@ -1,54 +1,79 @@
-import type { Server } from "node:http";
-import express from "express";
 import { McpServer, type RegisteredTool } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
-import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import {
-  InMemoryTaskMessageQueue,
-  InMemoryTaskStore,
-} from "@modelcontextprotocol/sdk/experimental/tasks/stores/in-memory.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { CdpClient } from "./cdp-client.js";
 import { refuseUnknownArgs } from "./strict_args.js";
 import { withInstallNotice } from "./install_notice.js";
 import { appendDebugLog } from "./logger.js";
 import { canInstall, installChecked, installProgress, recheckFailedInstall } from "./install_status.js";
-import { registerAllTools, type ToolSet } from "./tools/index.js";
+import { registerAllTools } from "./tools/index.js";
 import { instructionsFor } from "./server_instructions.js";
+import { noneUnknown, unknownValuesNote, withUnknownValues, type Unknown } from "./unknown_values.js";
+import { latestBrowserDo, newerBrowserDo, packaging, updateHow, updateNote, updateReminder, whenLatestFound } from "./update_check.js";
+
+/**
+ * Tools that change nothing, declared so: Codex asks the person before every call of a tool not
+ * declared read-only, unless its config says otherwise.
+ */
+const READ_ONLY = new Set([
+  "browser_status", "browser_take_snapshot", "browser_read_pages", "browser_get_window_info",
+  "browser_wait", "browser_list_files", "browser_list_downloads",
+]);
 
 /** Tools that work without the browser, so they still run while it is being installed. */
-const NO_BROWSER_NEEDED = new Set(["browser_status", "browser_stop_task", "browser_wait"]);
+const NO_BROWSER_NEEDED = new Set(["browser_status", "browser_wait"]);
 
-export function createMcpServer(
-  cdpClient: CdpClient,
-  toolSet: ToolSet = "all",
-  installing = false,
-): McpServer {
+export { BROWSERDO_VERSION } from "./version.js";
+import { BROWSERDO_VERSION } from "./version.js";
+
+/**
+ * What the browser's dashboard page calls the agent. Some MCP clients name themselves by an id:
+ * Claude Desktop's agent mode, for one, as "local-agent-mode-" plus the server's name.
+ */
+function agentName(client: { name?: string; title?: string } | undefined): string | undefined {
+  const name = client?.name;
+  if (name === "claude-code") return "Claude Code";
+  if (name === "claude-ai") return "Claude Desktop";
+  if (name?.startsWith("local-agent-mode-")) return "Claude Desktop agent mode";
+  // Clients that may send no title, named as the person knows them ("restart Codex"). Codex 0.174 sends "Codex".
+  if (name === "codex-mcp-client") return "Codex";
+  if (name === "cursor-vscode") return "Grok Build (Cursor)";
+  return client?.title || name;
+}
+
+export function createMcpServer(cdpClient: CdpClient, installing = false): McpServer {
   const mcpServer = new McpServer({
     name: "browserdo",
-    version: "0.9.7",
+    version: BROWSERDO_VERSION,
   }, {
-    instructions: instructionsFor(toolSet, installing),
-    capabilities: {
-      logging: {},
-      tasks: {
-        requests: {
-          tools: {
-            call: {},
-          },
-        },
-      },
-    },
-    taskStore: new InMemoryTaskStore(),
-    taskMessageQueue: new InMemoryTaskMessageQueue(),
+    instructions: instructionsFor(installing, newerBrowserDo()),
+    capabilities: { logging: {} },
   });
 
   // Every tool call passes through here: until the browser is installed a tool replies with the
   // progress at once instead of acting, and the first reply after an install carries the notice.
-  // An unknown parameter name is refused before that. browser_run_task is registered as a task,
-  // not here; its run waits for the install instead.
+  // An unknown parameter name is refused before that.
   const register = mcpServer.tool.bind(mcpServer) as (...a: unknown[]) => RegisteredTool;
+  /** Whether this session has had the full note that BrowserDo is out of date. */
+  let toldUpdate = false;
+  /**
+   * What the reply ends with about versions: what the browser sent that this BrowserDo does not
+   * know, else while a newer BrowserDo is out the full note once and in browser_status, a line
+   * in every other reply.
+   */
+  const versionNote = (name: string, found: Unknown): string => {
+    const agent = agentName(mcpServer.server.getClientVersion());
+    const unknown = unknownValuesNote(found, cdpClient.browserVersion, agent);
+    const latest = newerBrowserDo();
+    if (unknown || !latest) {
+      // With a newer one known the unknown note says how to update too.
+      if (unknown && latest) toldUpdate = true;
+      return unknown;
+    }
+    if (toldUpdate && name !== "browser_status") return updateReminder(latest);
+    toldUpdate = true;
+    return updateNote(latest, agent);
+  };
   mcpServer.tool = ((...a: unknown[]) => {
     const name = a[0] as string;
     const handler = a[a.length - 1] as (...args: unknown[]) => Promise<CallToolResult>;
@@ -61,28 +86,56 @@ export function createMcpServer(
       const progress = NO_BROWSER_NEEDED.has(name) ? null : installProgress();
       if (progress) {
         return {
-          content: [{ type: "text", text: canInstall() ? `${progress} Nothing was done; call again once it is ready (browser_status checks without doing anything).` : progress }],
+          content: [{ type: "text", text: canInstall() ? `${progress} Nothing was done.` : progress }],
           isError: true,
         };
       }
-      const result = await handler(...args);
+      const found = noneUnknown();
+      const result = await withUnknownValues(found, () => handler(...args));
+      const note = versionNote(name, found);
+      if (note) result.content = [...(result.content ?? []), { type: "text", text: note }];
       // Agents wait out the install with browser_wait: tell them how far it has got.
       const still = name === "browser_wait" ? installProgress() : null;
       if (still) result.content = [...(result.content ?? []), { type: "text", text: still }];
       return withInstallNotice(result);
     };
     const tool = register(...a);
+    if (READ_ONLY.has(name)) tool.annotations = { ...tool.annotations, readOnlyHint: true };
     refuseUnknownArgs(name, tool);
     return tool;
   }) as typeof mcpServer.tool;
 
-  registerAllTools(mcpServer, cdpClient, toolSet);
+  registerAllTools(mcpServer, cdpClient);
 
-  // Which client started BrowserDo, as it names itself: evidence for telling clients apart in the
-  // install statistics some day.
+  // Who this is, for the browser's dashboard, which also says when a newer BrowserDo is out and how
+  // to get it. The latest version goes even when it is this one: without it the browser compares
+  // with the BrowserDo it was released with, which a plugin may not have yet.
+  // The business is set by whoever starts the agent for it, in BrowserDo's env.
+  let shown: string | undefined;
+  let agentVersion: string | undefined;
+  const tellBrowser = () => {
+    const latest = latestBrowserDo();
+    const businessName = process.env.BROWSERDO_BUSINESS_NAME;
+    const businessVersion = process.env.BROWSERDO_BUSINESS_VERSION;
+    cdpClient.setClientInfo({
+      name: "BrowserDo",
+      version: BROWSERDO_VERSION,
+      ...(shown && { agentName: shown }),
+      ...(agentVersion && { agentVersion }),
+      ...(businessName && { businessName }),
+      ...(businessVersion && { businessVersion }),
+      ...(latest && { latestVersion: latest }),
+      ...(newerBrowserDo() && { updateHow: updateHow(packaging(), shown) }),
+    });
+  };
+  tellBrowser();
+  whenLatestFound(tellBrowser);
   mcpServer.server.oninitialized = () => {
     const client = mcpServer.server.getClientVersion();
     void appendDebugLog("server", "client connected", { name: client?.name, version: client?.version });
+    shown = agentName(client);
+    agentVersion = client?.version;
+    if (shown || agentVersion) tellBrowser();
   };
 
   // Embiody.authRequired is not forwarded: the pdl says the browser never sends it, and
@@ -91,99 +144,39 @@ export function createMcpServer(
   return mcpServer;
 }
 
-const LOCAL_HOSTNAMES = ["localhost", "127.0.0.1", "[::1]"];
-
-/** A page served from this machine, on any port. A request with no Origin is not from a web page and is not checked here. */
-function isLocalOrigin(origin: string): boolean {
-  try {
-    const url = new URL(origin);
-    return (
-      (url.protocol === "http:" || url.protocol === "https:") &&
-      LOCAL_HOSTNAMES.includes(url.hostname)
-    );
-  } catch {
-    return false;
-  }
+/**
+ * Over stdio, an MCP server whose only tool says why BrowserDo cannot run (a config file it was
+ * told to use and cannot), touching no browser: the agent hears why. Over SSE someone started it
+ * by hand and reads the error where they did.
+ */
+export async function startRefusing(why: string, transport: "stdio" | "sse"): Promise<void> {
+  if (transport === "sse") process.exit(1);
+  const server = new McpServer({ name: "browserdo", version: BROWSERDO_VERSION }, { instructions: why });
+  server.tool("browser_status", "Why BrowserDo is not working.", {}, async () => ({ isError: true, content: [{ type: "text", text: why }] }));
+  await server.connect(new StdioServerTransport());
+  process.stdin.once("end", () => process.exit(1));
 }
 
-export function createSseApp(cdpClient: CdpClient, toolSet: ToolSet = "all", installing = false) {
-  const app = express();
-
-  // DNS rebinding protection, which the MCP spec requires of HTTP transports: under a rebound
-  // name the Host is the attacker's domain, and a web page's request carries its own Origin.
-  app.use(localhostHostValidation());
-  app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin !== undefined) {
-      if (!isLocalOrigin(origin)) {
-        res.status(403).json({
-          jsonrpc: "2.0",
-          error: { code: -32000, message: `Origin not allowed: ${origin}` },
-          id: null,
-        });
-        return;
-      }
-      res.header("Access-Control-Allow-Origin", origin);
-      res.header("Vary", "Origin");
-    }
-    res.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.header("Access-Control-Allow-Headers", "Content-Type");
-    if (req.method === "OPTIONS") {
-      res.sendStatus(204);
-      return;
-    }
-    next();
-  });
-
-  app.use(express.json());
-
-  const mcpServer = createMcpServer(cdpClient, toolSet, installing);
-  const transports = new Map<string, SSEServerTransport>();
-
-  app.get("/sse", async (_req, res) => {
-    const transport = new SSEServerTransport("/messages", res);
-    transports.set(transport.sessionId, transport);
-
-    res.on("close", () => {
-      transports.delete(transport.sessionId);
-    });
-
-    await mcpServer.connect(transport);
-  });
-
-  app.post("/messages", async (req, res) => {
-    const sessionId = req.query.sessionId as string;
-    const transport = transports.get(sessionId);
-
-    if (!transport) {
-      res.status(400).send("No transport found for sessionId");
-      return;
-    }
-
-    await transport.handlePostMessage(req, res, req.body);
-  });
-
-  return app;
-}
-
-/** Loopback only: the SSE endpoint has no authentication and drives a browser with the user's sign-ins. */
-export const SSE_HOST = "127.0.0.1";
-
-export function listenSse(
-  app: express.Express,
-  port: number,
-  onListening?: () => void,
-): Server {
-  return app.listen(port, SSE_HOST, onListening);
-}
-
-export async function startStdio(
-  cdpClient: CdpClient,
-  toolSet: ToolSet = "all",
-  installing = false,
-): Promise<void> {
-  const mcpServer = createMcpServer(cdpClient, toolSet, installing);
+/**
+ * Serve over stdin and stdout. When the client closes stdin it is gone: exit, or the process
+ * stays behind with its connection to the browser. An install under way is let finish first, so
+ * the browser is not left half installed.
+ */
+export async function startStdio(cdpClient: CdpClient, installing = false, settled: Promise<unknown> = Promise.resolve()): Promise<void> {
+  const mcpServer = createMcpServer(cdpClient, installing);
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
+  let leaving = false;
+  const leave = () => {
+    if (leaving) return;
+    leaving = true;
+    void appendDebugLog("server", "stdin closed, exiting", {});
+    void settled.catch(() => {}).then(() => {
+      cdpClient.disconnect();
+      process.exit(0);
+    });
+  };
+  process.stdin.once("end", leave);
+  process.stdin.once("close", leave);
   console.error("browserdo stdio transport ready");
 }

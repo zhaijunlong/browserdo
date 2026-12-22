@@ -79,7 +79,7 @@ export function snapshotReply(
           // The id of this batch of numbers, which click/inputText must send back.
           snapshotId: `snap-${i + 1}`,
           annotatedImage: "UE5H-annotated",
-          // Supply emsn 1-30: the action layer blocks numbers "not shown this round", and a
+          // Supply emsn 1-30: the action layer blocks numbers no snapshot showed, and a
           // fixture with only one would shut out every test that uses a small number.
           annotatedContent: JSON.stringify({
             children: Array.from({ length: 30 }, (_, k) => ({
@@ -103,7 +103,7 @@ export function snapshotTabFailure(message: string) {
 }
 
 /**
- * A set of "everything succeeds" default routes, enough to run the whole runtime loop.
+ * A set of "everything succeeds" default routes, enough to run every action.
  * An individual test only overrides the one it cares about.
  */
 export function happyRoutes(): Record<string, CdpRoute | unknown> {
@@ -141,7 +141,7 @@ export function happyRoutes(): Record<string, CdpRoute | unknown> {
     "Embiody.browserTakeSnapshot": (p: Record<string, unknown>) =>
       snapshotReply(p),
     "Embiody.browserStartHumanControl": { success: true },
-    "Embiody.browserStopHumanControl": { success: true, reason: "agentRequested" },
+    "Embiody.browserStopHumanControl": { success: true },
   };
 }
 

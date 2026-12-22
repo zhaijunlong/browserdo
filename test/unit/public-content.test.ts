@@ -17,15 +17,10 @@ const BINARY = /\.(png|jpe?g|gif|ico|webp|woff2?)$/i;
 
 /** Chinese and Japanese is allowed only as data: words matched against pages, page text a test types or reads. */
 const CJK_DATA_FILES = new Set([
-  "browserdo.config.example.yaml", // the sensitive-word list, matched against pages
-  "src/runtime_sensitive.ts",
-  "src/runtime_types.ts", // status words the model answers in
-  "test/unit/sensitive.test.ts",
-  "test/unit/runtime-plan.test.ts",
-  "test/integration/runtime-loop.test.ts",
+  "src/agent_setup_text.ts", // what the browser's dashboard shows people in Chinese
+  "src/update_how_text.ts",
   "test/unit/annotated-content.test.ts", // text runs rendered from Chinese pages
   "test/module/browser-actions.test.ts", // Chinese typed into and selected in editors
-  "test/module/runtime-executor.test.ts",
   "test/live/live-browser.test.ts",
   "test/fixtures/editing.html",
   "scripts/pages/label_probe.html", // duplicate-label cases on Chinese words, which have no spaces between them
@@ -57,7 +52,9 @@ const RULES: Array<{ what: string; re: RegExp; files?: (f: string) => boolean }>
 test("nothing under browserdo/ names a machine, internal work or a person", () => {
   const files = execFileSync("git", ["ls-files"], { cwd: root, encoding: "utf8" })
     .split("\n")
-    .filter((f) => f && !BINARY.test(f) && f !== "test/unit/public-content.test.ts");
+    .filter((f) => f && !BINARY.test(f) && f !== "test/unit/public-content.test.ts")
+    // Made by scripts/build-plugin.mjs from src/, which is checked, and from npm packages.
+    .filter((f) => !f.startsWith("claude/plugin/server/"));
   const found: string[] = [];
   for (const file of files) {
     let text: string;
